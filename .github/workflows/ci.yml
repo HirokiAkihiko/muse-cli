@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust gateway tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: muse-gateway
+      # muse-login / muse-screen contain Windows-only code paths; their
+      # non-Windows stubs compile and test on Linux, the real WebView2 /
+      # UIA code is exercised by the windows job below.
+      - name: cargo test (gateway workspace)
+        working-directory: muse-gateway
+        run: cargo test --workspace
+
+  frontend:
+    name: Frontend typecheck + build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: muse-tauri/package-lock.json
+      - name: npm install
+        working-directory: muse-tauri
+        run: npm install
+      - name: npm run build (tsc + vite)
+        working-directory: muse-tauri
+        run: npm run build
+
+  windows:
+    name: Windows build check (Tauri + gateway)
+    runs-on: windows-latest
+    # Compile-only: no installer, no signing. This is what verifies the
+    # WebView2 login window and other Windows-only code paths.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            muse-gateway
+            muse-tauri/src-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: muse-tauri/package-lock.json
+      - name: cargo check (gateway workspace, incl. muse-login/muse-screen)
+        working-directory: muse-gateway
+        run: cargo check --workspace --all-targets
+      - name: npm install + build frontend
+        working-directory: muse-tauri
+        run: |
+          npm install
+          npm run build
+      - name: cargo check (Tauri shell)
+        working-directory: muse-tauri/src-tauri
+        run: cargo check

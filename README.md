@@ -33,6 +33,53 @@ Skills settings — server skills for the agent loop and the local `@alias` list
 - **In-app sign-in** — log in to Muse in a window inside the app (WebView2); your session is saved automatically.
 - **Auto-start backend** — the Rust gateway backend starts with the app; no manual steps.
 
+## This fork: multichat tabs + proxy per account
+
+This is a fork of [anggaset1705/muse-cli](https://github.com/anggaset1705/muse-cli)
+(MIT). Upstream behaviour is unchanged when you use neither feature below:
+chats still waterfall across accounts and connect directly.
+
+- **Multichat tabs** — open several chat tabs in parallel. Each tab is
+  bound to one Muse account (picker in the chat header: label, status,
+  weekly quota %, proxy). Switching the account rebinds only that tab —
+  no logout, other tabs keep streaming. A bound tab never silently
+  fails over to another account: if its account is out of quota or
+  signed out you get a clear error and can switch accounts yourself.
+  "Auto" keeps the upstream waterfall. Tabs, bindings, and composer
+  drafts survive restarts; a dot marks replies that finished in a
+  background tab. The gateway API accepts the same binding as
+  `account_id` on `/v1/chat/completions`, `/v1/responses`, and agent
+  sessions (`"auto"`/omitted = waterfall).
+- **Proxy per account** — Settings → **Proxies**: import a list (one per
+  line, textarea or file), test each entry (exit IP + latency), and
+  assign one proxy per account. Accepted formats:
+
+  ```
+  socks5://user:pass@host:port
+  http://host:port
+  host:port
+  host:port:user:pass
+  ```
+
+  All traffic for an account — chat (per-account Chromium context),
+  session renewal, quota checks — egresses through its proxy.
+  **Fail-closed:** an assigned-but-dead proxy fails the request; it
+  never falls back to your real IP. Proxy passwords are stored with
+  the account file's protection (DPAPI on Windows) and are never
+  shown back in the UI or logs. Keep **one stable proxy per account**:
+  frequently changing an account's exit IP can trigger re-verification.
+- **Sign-in through a proxy** — the login dialog can pick a pool proxy:
+  the WebView2 sign-in window egresses through it (its own profile per
+  proxy) and the proxy is assigned to the saved account afterwards.
+  Limitation: proxies with username/password cannot authenticate in
+  the sign-in window yet — sign in directly (or via a no-auth proxy),
+  then assign the authenticated proxy in Settings; chat traffic
+  answers proxy auth normally.
+
+The upstream disclaimer below applies unchanged: this is still an
+unofficial third-party app, and using multiple accounts / proxies does
+not change Muse's Terms of Service.
+
 ## Requirements
 
 - Windows 10 or 11

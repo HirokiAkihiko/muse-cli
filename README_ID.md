@@ -33,6 +33,51 @@ Pengaturan skill — server skill untuk agent loop dan daftar `@alias` lokal:
 - **Login di dalam aplikasi** — login Muse lewat jendela di dalam aplikasi (WebView2); sesinya tersimpan otomatis.
 - **Backend jalan otomatis** — backend gateway (Rust) ikut nyala waktu aplikasi dibuka; nggak ada langkah manual.
 
+## Fork ini: tab multichat + proxy per akun
+
+Ini fork dari [anggaset1705/muse-cli](https://github.com/anggaset1705/muse-cli)
+(MIT). Perilaku upstream tidak berubah kalau dua fitur di bawah tidak
+dipakai: chat tetap waterfall antar akun dan koneksi langsung.
+
+- **Tab multichat** — buka beberapa tab chat paralel. Tiap tab terikat
+  satu akun Muse (pemilih di header chat: label, status, kuota
+  mingguan %, proxy). Ganti akun hanya mengubah tab itu — tanpa logout,
+  tab lain tetap streaming. Tab terikat tidak pernah diam-diam pindah
+  akun: kalau akunnya habis kuota / belum login, errornya jelas dan
+  kamu bisa ganti akun sendiri. "Auto" = waterfall upstream. Tab,
+  ikatan akun, dan draft composer awet antar restart; titik penanda
+  untuk balasan yang selesai di tab latar. API gateway menerima ikatan
+  yang sama sebagai `account_id` di `/v1/chat/completions`,
+  `/v1/responses`, dan sesi agent (`"auto"`/kosong = waterfall).
+- **Proxy per akun** — Pengaturan → **Proxy**: impor daftar (satu per
+  baris, textarea atau file), tes tiap entri (IP keluar + latensi),
+  tugaskan satu proxy per akun. Format yang diterima:
+
+  ```
+  socks5://user:pass@host:port
+  http://host:port
+  host:port
+  host:port:user:pass
+  ```
+
+  Semua trafik akun — chat (konteks Chromium per akun), renew sesi,
+  cek kuota — keluar lewat proxynya. **Fail-closed:** proxy terpasang
+  tapi mati = request gagal, tidak pernah fallback ke IP asli.
+  Password proxy disimpan mengikuti perlindungan file akun (DPAPI di
+  Windows) dan tidak pernah ditampilkan lagi di UI/log. Pakai **satu
+  proxy stabil per akun**: sering ganti IP keluar bisa memicu
+  verifikasi ulang.
+- **Login lewat proxy** — dialog login bisa memilih proxy dari pool:
+  jendela masuk WebView2 keluar lewat proxy itu (profil sendiri per
+  proxy) dan proxy ditugaskan ke akun setelah tersimpan. Batasan:
+  proxy ber-username/password belum bisa autentikasi di jendela masuk
+  — login langsung (atau lewat proxy tanpa auth), lalu tugaskan proxy
+  ber-auth di Pengaturan; trafik chat menjawab auth proxy seperti biasa.
+
+Disclaimer upstream di bawah tetap berlaku: ini tetap aplikasi pihak
+ketiga tidak resmi, dan memakai banyak akun / proxy tidak mengubah
+Ketentuan Layanan Muse.
+
 ## Syarat
 
 - Windows 10 atau 11
