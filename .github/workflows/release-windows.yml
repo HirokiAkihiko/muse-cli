@@ -1,0 +1,136 @@
+name: Release Windows installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag release (dibuat bila belum ada)"
+        required: true
+        default: "fork-v0.1.2-multichat-proxy"
+  push:
+    tags: ["fork-v*"]
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release-windows:
+    name: Build Windows installer + GitHub Release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            muse-gateway
+            muse-tauri/src-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: muse-tauri/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: muse-tauri
+        run: npm ci
+
+      # Sidecar externalBin must exist before the Tauri build script runs.
+      - name: Build gateway sidecar
+        working-directory: muse-tauri
+        run: npm run build:gateway
+
+      - name: Build Tauri installer (NSIS/MSI)
+        working-directory: muse-tauri
+        run: npm run tauri build
+
+      - name: List installer output
+        run: |
+          find muse-tauri/src-tauri/target/release/bundle -type f \
+            \( -name '*.exe' -o -name '*.msi' \) -exec ls -lh {} \;
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: muse-cli-windows-installer
+          if-no-files-found: error
+          path: |
+            muse-tauri/src-tauri/target/release/bundle/nsis/*.exe
+            muse-tauri/src-tauri/target/release/bundle/msi/*.msi
+
+      - name: Create/update GitHub Release with installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          mapfile -t FILES < <(find muse-tauri/src-tauri/target/release/bundle \
+            -type f \( -name '*.exe' -o -name '*.msi' \) | sort)
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "Tidak ada installer .exe/.msi yang dihasilkan" >&2
+            exit 1
+          fi
+          printf 'Installer:\n'; printf '  %s\n' "${FILES[@]}"
+
+          cat > release-notes.md <<'NOTES'
+          ## Muse CLI — fork multichat + proxy per akun (Windows)
+
+          Build Windows dari branch `feat/multichat-proxy` fork ini
+          (upstream: anggaset1705/muse-cli, MIT).
+
+          ### Isi fork
+          - **Multichat**: tab chat paralel, tiap tab terikat satu akun Muse;
+            ganti akun dari header chat tanpa logout, tanpa mengganggu tab lain.
+            Mode Auto tetap memakai waterfall kuota upstream.
+          - **Proxy per akun**: import daftar proxy massal di Settings → Proxies
+            (format `socks5://user:pass@host:port`, `http://host:port`,
+            `host:port`, `host:port:user:pass`), tugaskan ke akun, tombol test
+            IP keluar + latensi. Fail-closed: proxy mati = request berhenti,
+            tidak bocor ke IP asli.
+          - **DPAPI**: file akun + pool proxy terenkripsi di Windows
+            (upstream ternyata menyimpannya plaintext).
+
+          ### Cara pakai
+          1. Download installer `.exe` (NSIS) di bawah, jalankan, install.
+          2. Buka aplikasi, login akun-akun Muse kamu.
+          3. Settings → Proxies: import daftar proxy, tugaskan satu proxy
+             ke tiap akun, klik Test untuk cek IP keluar.
+          4. Buka tab chat, pilih akun di header chat. Buka tab lain untuk
+             akun lain — semuanya jalan paralel.
+
+          ### Catatan / batasan
+          - Installer **tidak ditandatangani** (unsigned): Windows SmartScreen
+            mungkin memperingatkan "Windows protected your PC" — klik
+            *More info → Run anyway* bila kamu percaya build ini (source-nya
+            terbuka di repo ini, build-nya dari GitHub Actions).
+          - Proxy ber-username/password belum bisa autentikasi di jendela
+            login WebView2: login dulu (langsung / proxy tanpa auth), lalu
+            tugaskan proxy ber-auth di Settings.
+          - Runtime Windows belum teruji manual oleh pembuat fork; laporkan
+            error/screenshot bila ada yang nyangkut.
+          - Disclaimer ToS upstream tetap berlaku: aplikasi pihak ketiga
+            tidak resmi, browser automation + multi-akun adalah wilayah
+            abu-abu ToS Muse. Pakai atas risiko sendiri.
+          NOTES
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG sudah ada — perbarui notes + aset."
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "Muse CLI fork $TAG (Windows)" \
+              --notes-file release-notes.md --prerelease
+            gh release upload "$TAG" "${FILES[@]}" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "${FILES[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Muse CLI fork $TAG (Windows)" \
+              --notes-file release-notes.md --prerelease
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json url,assets \
+            --jq '.url, (.assets[] | "\(.name) \(.size) bytes \(.url)")'
