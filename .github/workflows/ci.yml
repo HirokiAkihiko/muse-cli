@@ -65,6 +65,13 @@ jobs:
         run: |
           npm install
           npm run build
+      # The Tauri build script refuses to run while the externalBin
+      # sidecar (src-tauri/binaries/muse-gateway-<triple>.exe) is
+      # missing, so build + place the real gateway first. This also
+      # proves the gateway links on Windows, not just type-checks.
+      - name: build gateway sidecar (externalBin)
+        working-directory: muse-tauri
+        run: npm run build:gateway
       - name: cargo check (Tauri shell)
         working-directory: muse-tauri/src-tauri
         run: cargo check
