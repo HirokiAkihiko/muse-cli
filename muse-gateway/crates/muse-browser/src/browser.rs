@@ -48,6 +48,11 @@ use chromiumoxide::cdp::browser_protocol::network::{
     Cookie, CookieParam, CookieSameSite, EventResponseReceived, TimeSinceEpoch,
 };
 use chromiumoxide::cdp::browser_protocol::storage::SetCookiesParams as StorageSetCookiesParams;
+use chromiumoxide::cdp::browser_protocol::fetch::{
+    AuthChallengeResponse, AuthChallengeResponseResponse, ContinueRequestParams,
+    ContinueWithAuthParams, EnableParams as FetchEnableParams, EventAuthRequired,
+    EventRequestPaused,
+};
 use chromiumoxide::cdp::browser_protocol::target::{
     CreateBrowserContextParams, CreateTargetParams, DisposeBrowserContextParams,
 };
@@ -163,6 +168,7 @@ struct TabState {
     local: bool,
     rate_limited: Arc<AtomicBool>,
     listener_task: Option<JoinHandle<()>>,
+    proxy_auth_task: Option<JoinHandle<()>>,
     busy: bool,
     stale: bool,
     quota_note: String,
@@ -180,6 +186,7 @@ impl TabState {
             local: false,
             rate_limited,
             listener_task: None,
+            proxy_auth_task: None,
             busy: false,
             stale: false,
             quota_note: String::new(),
@@ -203,6 +210,10 @@ struct SharedState {
     handler: Option<JoinHandle<()>>,
     tabs: HashMap<String, Arc<Mutex<TabState>>>,
     context_auth: HashMap<String, String>,
+    /// Fork: proxy fingerprint each live tab/context was created with.
+    /// A mismatch (proxy assigned/changed/removed) forces tab recreate,
+    /// because a CDP browser context's proxyServer is immutable.
+    proxy_fingerprints: HashMap<String, String>,
     reset_contexts: HashSet<String>,
     /// Profil Chromium ephemeral unik per launch (dibersihkan saat shutdown).
     profile_dir: Option<PathBuf>,
@@ -235,6 +246,7 @@ impl BrowserDriver {
                     handler: None,
                     tabs: HashMap::new(),
                     context_auth: HashMap::new(),
+                    proxy_fingerprints: HashMap::new(),
                     reset_contexts: HashSet::new(),
                     profile_dir: None,
                 }),
@@ -423,13 +435,32 @@ impl BrowserDriver {
     ) -> Result<Arc<Mutex<TabState>>, MuseError> {
         // Tab lama yang sudah ditandai stale dibuang dulu (port Checkin .NET
         // yang menutup tab Stale saat check-in).
+        let want_proxy_fp = account
+            .proxy
+            .as_ref()
+            .map(|p| p.fingerprint())
+            .unwrap_or_default();
         let existing = {
             let state = self.inner.state.lock().await;
+            let fp_ok = state
+                .proxy_fingerprints
+                .get(&account.id)
+                .map(|fp| fp == &want_proxy_fp)
+                .unwrap_or(want_proxy_fp.is_empty());
+            let _ = fp_ok; // checked again below before reuse
             state.tabs.get(&account.id).cloned()
         };
         if let Some(tab) = existing {
             let stale = tab.try_lock().map(|t| t.stale).unwrap_or(false);
-            if !stale {
+            let fp_ok = {
+                let state = self.inner.state.lock().await;
+                state
+                    .proxy_fingerprints
+                    .get(&account.id)
+                    .map(|fp| fp == &want_proxy_fp)
+                    .unwrap_or(want_proxy_fp.is_empty())
+            };
+            if !stale && fp_ok {
                 return Ok(tab);
             }
             self.close_tab_locked(&account.id, tab).await;
@@ -442,8 +473,17 @@ impl BrowserDriver {
             )));
         }
         let browser = self.browser_handle().await?;
+        // Fork: per-account proxy on the CDP browser context itself.
+        // Fail-closed: if Chromium rejects the proxy the context (and
+        // the request) fails — there is no direct-connection fallback.
+        let ctx_params = match &account.proxy {
+            Some(proxy) => CreateBrowserContextParams::builder()
+                .proxy_server(proxy.cdp_proxy_server())
+                .build(),
+            None => CreateBrowserContextParams::default(),
+        };
         let ctx = browser
-            .execute(CreateBrowserContextParams::default())
+            .execute(ctx_params)
             .await
             .map_err(|e| MuseError::internal(format!("create browser context: {e}")))?
             .result
@@ -491,8 +531,18 @@ impl BrowserDriver {
         let rate_limited = Arc::new(AtomicBool::new(false));
         // Port `page.Response` .NET (OpenTab): 429 dari muse.ai /api/*.
         let listener_task = spawn_rate_limit_listener(page.clone(), rate_limited.clone()).await;
+        // Fork: answer proxy auth challenges for this account's proxy.
+        // Without credentials Chromium would show/fail the 407; the
+        // Fetch-domain handler supplies them per request.
+        let proxy_auth_task = match &account.proxy {
+            Some(proxy) if proxy.username.is_some() => {
+                spawn_proxy_auth_listener(page.clone(), proxy.clone()).await
+            }
+            _ => None,
+        };
         let mut tab = TabState::new(page, ctx.clone(), rate_limited);
         tab.listener_task = listener_task;
+        tab.proxy_auth_task = proxy_auth_task;
         let tab = Arc::new(Mutex::new(tab));
         let mut state = self.inner.state.lock().await;
         // Balapan: tab lain mungkin sudah dibuat selagi await di atas.
@@ -502,6 +552,9 @@ impl BrowserDriver {
         state
             .context_auth
             .insert(account.id.clone(), BrowserSessionStore::authentication_hash(account));
+        state
+            .proxy_fingerprints
+            .insert(account.id.clone(), want_proxy_fp);
         state.tabs.insert(account.id.clone(), tab.clone());
         Ok(tab)
     }
@@ -510,6 +563,9 @@ impl BrowserDriver {
         let (page, ctx, listener) = {
             let mut t = tab.lock().await;
             if let Some(h) = t.listener_task.take() {
+                h.abort();
+            }
+            if let Some(h) = t.proxy_auth_task.take() {
                 h.abort();
             }
             (t.page.clone(), t.context_id.clone(), ())
@@ -524,6 +580,7 @@ impl BrowserDriver {
         let mut state = self.inner.state.lock().await;
         state.tabs.remove(account_id);
         state.context_auth.remove(account_id);
+        state.proxy_fingerprints.remove(account_id);
     }
 
     // -- eval --------------------------------------------------------------
@@ -1672,6 +1729,7 @@ impl MuseDriver for BrowserDriver {
         tabs = state.tabs.values().cloned().collect();
         state.tabs.clear();
         state.context_auth.clear();
+        state.proxy_fingerprints.clear();
         state.reset_contexts.clear();
         let browser = state.browser.take();
         let handler = state.handler.take();
@@ -1680,6 +1738,9 @@ impl MuseDriver for BrowserDriver {
         for tab in tabs {
             let mut t = tab.lock().await;
             if let Some(h) = t.listener_task.take() {
+                h.abort();
+            }
+            if let Some(h) = t.proxy_auth_task.take() {
                 h.abort();
             }
             let _ = t.page.clone().close().await;
@@ -1816,6 +1877,7 @@ impl MuseDriver for BrowserDriver {
             &account.cookies,
             self.inner.settings.wake_confirm_seconds,
             2.0,
+            account.proxy.as_ref(),
         )
         .await?;
         self.invalidate_account(&account.id).await?;
@@ -2168,6 +2230,68 @@ async fn press_key(page: &Page, key: &str, code: &str, vk: i64, text: Option<&st
 
 /// Listener 429: port `page.Response` di `OpenTab` (.NET) — bila ada
 /// respons 429 dari `muse.ai/api/*`, tandai tab rate-limited.
+/// Fork: answer proxy `407` challenges for one account's proxy via the
+/// CDP Fetch domain. Chromium's `--proxy-server` / context `proxyServer`
+/// carry no credentials, so authenticated proxies need this handler.
+/// Only proxy-source challenges get credentials; origin (site) auth
+/// challenges are cancelled so credentials never leak to a website.
+async fn spawn_proxy_auth_listener(
+    page: Page,
+    proxy: crate::types::AccountProxy,
+) -> Option<JoinHandle<()>> {
+    let enable = FetchEnableParams::builder()
+        .handle_auth_requests(true)
+        .build();
+    if page.execute(enable).await.is_err() {
+        return None;
+    }
+    let mut auth_events = page.event_listener::<EventAuthRequired>().await.ok()?;
+    let mut paused_events = page.event_listener::<EventRequestPaused>().await.ok()?;
+    let username = proxy.username.clone().unwrap_or_default();
+    let password = proxy.password.clone().unwrap_or_default();
+    Some(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                ev = auth_events.next() => {
+                    let Some(ev) = ev else { break };
+                    let is_proxy = format!("{:?}", ev.auth_challenge.source)
+                        .to_lowercase()
+                        .contains("proxy");
+                    let response = if is_proxy {
+                        AuthChallengeResponse::builder()
+                            .response(AuthChallengeResponseResponse::ProvideCredentials)
+                            .username(username.clone())
+                            .password(password.clone())
+                            .build()
+                    } else {
+                        AuthChallengeResponse::builder()
+                            .response(AuthChallengeResponseResponse::CancelAuth)
+                            .build()
+                    };
+                    if let Ok(response) = response {
+                        if let Ok(params) = ContinueWithAuthParams::builder()
+                            .request_id(ev.request_id.clone())
+                            .auth_challenge_response(response)
+                            .build()
+                        {
+                            let _ = page.execute(params).await;
+                        }
+                    }
+                }
+                ev = paused_events.next() => {
+                    let Some(ev) = ev else { break };
+                    if let Ok(params) = ContinueRequestParams::builder()
+                        .request_id(ev.request_id.clone())
+                        .build()
+                    {
+                        let _ = page.execute(params).await;
+                    }
+                }
+            }
+        }
+    }))
+}
+
 async fn spawn_rate_limit_listener(
     page: Page,
     flag: Arc<AtomicBool>,

@@ -87,6 +87,13 @@ pub fn store_account_to_browser(acc: &StoreAccount) -> muse_browser::Account {
         success_count: acc.success_count as u64,
         fail_count: acc.fail_count as u64,
         meta: acc.meta.clone(),
+        proxy: acc.proxy.as_ref().map(|p| muse_browser::types::AccountProxy {
+            scheme: p.scheme.as_str().to_string(),
+            host: p.host.clone(),
+            port: p.port,
+            username: p.username.clone(),
+            password: p.password.clone(),
+        }),
     }
 }
 
@@ -109,6 +116,24 @@ pub async fn acquire_for_request(
     hint: Option<&str>,
     kind: Option<&str>,
 ) -> Result<(Option<StoreAccount>, muse_browser::Account), CoreError> {
+    acquire_for_request_bound(pool, requires_account, hint, kind, None).await
+}
+
+/// Fork multichat: like [`acquire_for_request`], but `bound_account`
+/// (explicit account id) leases exactly that account — no waterfall,
+/// no failover to another account. `None` keeps upstream behaviour.
+pub async fn acquire_for_request_bound(
+    pool: &Arc<Mutex<AccountPool>>,
+    requires_account: bool,
+    hint: Option<&str>,
+    kind: Option<&str>,
+    bound_account: Option<&str>,
+) -> Result<(Option<StoreAccount>, muse_browser::Account), CoreError> {
+    if let Some(account_id) = muse_store::account::normalize_account_id(bound_account) {
+        let acc = acquire_account_specific(pool, &account_id, kind).await?;
+        let browser = store_account_to_browser(&acc);
+        return Ok((Some(acc), browser));
+    }
     let pool_empty = pool
         .lock()
         .map(|g| g.store.all().is_empty())
@@ -119,6 +144,38 @@ pub async fn acquire_for_request(
     let acc = acquire_account(pool, &[], hint, kind).await?;
     let browser = store_account_to_browser(&acc);
     Ok((Some(acc), browser))
+}
+
+/// Lease one specific account, waiting only while it is busy with
+/// another request (multichat tabs on the same account serialize).
+/// Every other unusable state fails fast with the store's clear error.
+pub async fn acquire_account_specific(
+    pool: &Arc<Mutex<AccountPool>>,
+    account_id: &str,
+    kind: Option<&str>,
+) -> Result<StoreAccount, CoreError> {
+    let timeout = {
+        let guard = pool.lock().map_err(|_| CoreError::internal("account pool poisoned"))?;
+        guard.acquire_timeout
+    };
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
+    loop {
+        let attempt = {
+            let mut guard = pool.lock().map_err(|_| CoreError::internal("account pool poisoned"))?;
+            guard.acquire_specific(account_id, kind)
+        };
+        match attempt {
+            Ok(acc) => return Ok(acc),
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("is busy") && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                return Err(CoreError::no_account(Some(&msg)));
+            }
+        }
+    }
 }
 
 /// Apply a refreshed session the driver reported back into the pool
@@ -330,8 +387,16 @@ impl AgentDriver for AgentDriverAdapter {
         let mut attempt: i64 = 0;
         loop {
             cancel.throw_if_cancelled()?;
-            let store_account: Option<StoreAccount> = if !needs_account && pool_empty {
+            let bound = muse_store::account::normalize_account_id(req.account_id.as_deref());
+            let store_account: Option<StoreAccount> = if bound.is_none() && !needs_account && pool_empty {
                 None
+            } else if let Some(account_id) = &bound {
+                // Fork multichat: bound tab leases exactly its account.
+                Some(
+                    acquire_account_specific(&self.pool, account_id, Some("chat"))
+                        .await
+                        .map_err(|e| AgentError::Message(e.message))?,
+                )
             } else {
                 Some(
                     acquire_account(&self.pool, &tried, req.session_id.as_deref(), Some("chat"))
@@ -396,7 +461,10 @@ impl AgentDriver for AgentDriverAdapter {
                         let guard = self.pool.lock().map_err(|_| AgentError::Message("account pool poisoned".into()))?;
                         guard.has_alternative(&tried)
                     };
-                    if !emitted
+                    // Bound-account mode never fails over to another
+                    // account — the tab's account is the user's choice.
+                    if bound.is_none()
+                        && !emitted
                         && retryable_upstream
                         && attempt < self.max_failover
                         && has_alt
@@ -649,6 +717,7 @@ pub fn persist_agent_session(
             pending_question: g.pending_question.clone(),
             follow_ups: g.follow_ups.clone(),
         }),
+        account_id: session.account_id.clone(),
     };
     if let Err(e) = store.save(&mut cs) {
         eprintln!("muse-gateway: failed to persist agent session {}: {e}", session.id);
@@ -695,6 +764,7 @@ pub async fn restore_persisted_sessions(state: &Arc<AppState>) {
             continue;
         };
         session.id = stored.id.clone();
+        session.account_id = stored.account_id.clone();
         session.title = stored.title.clone();
         session.reply_language = "English".to_string();
         session.history = stored
@@ -744,12 +814,15 @@ fn collect_json_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) 
 /// channel simply closes after the last delta. The account id used is written
 /// to `account_id_out` (for request logging) as soon as it is known; it stays
 /// `None` on the anonymous path.
+/// Fork multichat variant: `bound_account` pins the chat to one account
+/// (no waterfall, no failover). `None` = upstream behaviour.
 pub fn spawn_browser_chat(
     state: Arc<AppState>,
     req: BrowserChatRequest,
     hint: Option<String>,
     kind: &'static str,
     account_id_out: Arc<Mutex<Option<String>>>,
+    bound_account: Option<String>,
 ) -> mpsc::UnboundedReceiver<Result<String, CoreError>> {
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -757,8 +830,14 @@ pub fn spawn_browser_chat(
         let mut tried: Vec<String> = Vec::new();
         let mut attempts: i64 = 0;
         loop {
-            let acquired =
-                acquire_for_request(&state.pool, state.driver.requires_account(), hint.as_deref(), Some(kind)).await;
+            let acquired = acquire_for_request_bound(
+                &state.pool,
+                state.driver.requires_account(),
+                hint.as_deref(),
+                Some(kind),
+                bound_account.as_deref(),
+            )
+            .await;
             let (store_account, browser_account) = match acquired {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -812,7 +891,12 @@ pub fn spawn_browser_chat(
                 .lock()
                 .map(|g| g.has_alternative(&tried))
                 .unwrap_or(false);
-            if !emitted && retryable_upstream && attempts < max_failover && alternative {
+            if bound_account.is_none()
+                && !emitted
+                && retryable_upstream
+                && attempts < max_failover
+                && alternative
+            {
                 attempts += 1;
                 continue;
             }

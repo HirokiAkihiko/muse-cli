@@ -29,6 +29,9 @@ pub struct ChatRequest {
     /// Agent session id (conversation hint, so the driver reuses the same
     /// upstream thread).
     pub session_id: Option<String>,
+    /// Fork multichat: explicit account binding for this session.
+    /// `None` = upstream waterfall across the pool.
+    pub account_id: Option<String>,
     /// Full planner message list (system prompt + history + user turn),
     /// as JSON objects with `role` / `content`.
     pub messages: Vec<serde_json::Value>,

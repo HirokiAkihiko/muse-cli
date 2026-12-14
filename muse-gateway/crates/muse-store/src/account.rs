@@ -22,6 +22,7 @@ use serde_json::{Map, Value};
 use crate::error::{now_unix, random_hex_bytes, sha256_hex_upper, StoreError};
 use crate::json::{read_file_to_string, ser_f64_dotnet, write_atomic};
 use crate::protect::{PlaintextProtector, Protector};
+use crate::proxy::ProxyConfig;
 use crate::quota::{classify as classify_quota, QuotaPhase};
 
 /// Session cookies whose presence defines an authenticated account
@@ -142,6 +143,12 @@ pub struct Account {
     pub fail_count: i64,
     #[serde(default, alias = "meta")]
     pub meta: Map<String, Value>,
+    /// Fork: per-account proxy (multichat/proxy). Absent = direct
+    /// connection, exactly the upstream behaviour. Stored inside
+    /// `accounts.json`, so it inherits the file protection (DPAPI on
+    /// Windows once the gateway wires the protector).
+    #[serde(default, alias = "proxy", skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyConfig>,
 }
 
 fn default_true() -> bool {
@@ -169,6 +176,7 @@ impl Default for Account {
             success_count: 0,
             fail_count: 0,
             meta: Map::new(),
+            proxy: None,
         }
     }
 }
@@ -257,6 +265,10 @@ impl Account {
         );
         obj.insert("fail_count".into(), Value::Number(self.fail_count.into()));
         obj.insert("meta".into(), Value::Object(self.meta.clone()));
+        obj.insert(
+            "proxy".into(),
+            self.proxy.as_ref().map(|p| p.public()).unwrap_or(Value::Null),
+        );
         Value::Object(obj)
     }
 }
@@ -270,6 +282,18 @@ fn dotnet_number(v: f64) -> Value {
         serde_json::Number::from_f64(v)
             .map(Value::Number)
             .unwrap_or(Value::Null)
+    }
+}
+
+/// Normalize a caller-supplied account binding: `None`, empty, and
+/// `"auto"` (any case) all mean "no binding — upstream waterfall".
+/// Anything else is an explicit account id (fork multichat).
+pub fn normalize_account_id(raw: Option<&str>) -> Option<String> {
+    let v = raw?.trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(v.to_string())
     }
 }
 
@@ -366,6 +390,11 @@ impl AccountStore {
 
     pub fn file(&self) -> &Path {
         &self.file
+    }
+
+    /// Install the file protector (DPAPI on Windows). Call before load.
+    pub fn set_protector(&mut self, protector: Arc<dyn Protector>) {
+        self.protector = protector;
     }
 
     /// `true` bila `load()` terakhir gagal padahal file ADA — artinya isi
@@ -721,6 +750,10 @@ impl AccountPool {
         }
     }
 
+    pub fn set_protector(&mut self, protector: Arc<dyn Protector>) {
+        self.store.set_protector(protector);
+    }
+
     pub fn load(&mut self) -> Result<(), StoreError> {
         self.store.load()
     }
@@ -864,6 +897,59 @@ impl AccountPool {
                     && self.inflight.get(&a.id).copied().unwrap_or(0) < self.max_concurrency
             })
             .collect()
+    }
+
+    /// Acquire ONE specific account by id (fork multichat: a chat tab is
+    /// bound to an account). No waterfall, no silent failover: every
+    /// unusable state is a clear error naming the account, so the user
+    /// can switch tabs/accounts themselves.
+    pub fn acquire_specific(
+        &mut self,
+        account_id: &str,
+        kind: Option<&str>,
+    ) -> Result<Account, StoreError> {
+        let now = now_unix();
+        let acc = self
+            .store
+            .get(account_id)
+            .ok_or_else(|| StoreError::not_found(format!("account '{account_id}' not found")))?;
+        let label = if acc.label.is_empty() { acc.id.clone() } else { acc.label.clone() };
+        if !acc.enabled {
+            return Err(StoreError::invalid(format!(
+                "account '{label}' is disabled; enable it or switch this chat to another account"
+            )));
+        }
+        if acc.status == AccountStatus::Invalid {
+            return Err(StoreError::invalid(format!(
+                "account '{label}' is not signed in (session invalid); sign in again or switch this chat to another account"
+            )));
+        }
+        if missing_session_cookies(&acc.cookies).len() == SESSION_COOKIES.len() {
+            return Err(StoreError::invalid(format!(
+                "account '{label}' has no saved login; sign in or switch this chat to another account"
+            )));
+        }
+        if !acc.is_available(now) {
+            return Err(StoreError::invalid(format!(
+                "account '{label}' is cooling down; wait or switch this chat to another account"
+            )));
+        }
+        if Self::kind_blocked(&acc, kind, now) {
+            return Err(StoreError::invalid(format!(
+                "account '{label}' is temporarily blocked for this request kind; switch this chat to another account"
+            )));
+        }
+        if self.quota_phase(&acc, now) == QuotaPhase::Exhausted {
+            return Err(StoreError::out_of_credit(format!(
+                "account '{label}' exhausted its weekly quota and extra tokens; switch this chat to another account (no automatic waterfall in bound-account mode)"
+            )));
+        }
+        if self.inflight.get(&acc.id).copied().unwrap_or(0) >= self.max_concurrency {
+            return Err(StoreError::invalid(format!(
+                "account '{label}' is busy with another request; wait for it to finish or switch this chat to another account"
+            )));
+        }
+        Ok(self.take(acc))
     }
 
     /// `AccountPool.HasAlternative` (Store.cs:203-208).
@@ -1415,6 +1501,50 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn normalize_account_id_auto_means_waterfall() {
+        assert_eq!(normalize_account_id(None), None);
+        assert_eq!(normalize_account_id(Some("")), None);
+        assert_eq!(normalize_account_id(Some(" auto ")), None);
+        assert_eq!(normalize_account_id(Some("AUTO")), None);
+        assert_eq!(
+            normalize_account_id(Some("acc_0123456789")),
+            Some("acc_0123456789".to_string())
+        );
+    }
+
+    #[test]
+    fn acquire_specific_never_waterfalls() {
+        let dir = tmpdir("specific");
+        let file = dir.join("accounts.json");
+        let mut pool = AccountPool::new(&file, "affinity", 1, 120.0, 60.0);
+        let mut a = sample_account();
+        a.id = "acc_aaaaaaaaaa".to_string();
+        a.label = "bound".to_string();
+        let mut b = sample_account();
+        b.id = "acc_bbbbbbbbbb".to_string();
+        b.label = "other".to_string();
+        pool.store.upsert(a).unwrap();
+        pool.store.upsert(b).unwrap();
+
+        // Bound account is the one leased, even though another is free.
+        let got = pool.acquire_specific("acc_aaaaaaaaaa", None).unwrap();
+        assert_eq!(got.id, "acc_aaaaaaaaaa");
+        // Busy bound account errors clearly instead of taking "other".
+        let err = pool.acquire_specific("acc_aaaaaaaaaa", None).unwrap_err();
+        assert!(err.to_string().contains("busy"), "{err}");
+        pool.release("acc_aaaaaaaaaa", ReleaseOutcome::Success).unwrap();
+
+        // Unknown / disabled / invalid all error, never fall over.
+        assert!(pool.acquire_specific("acc_nope", None).is_err());
+        let mut dis = pool.store.get("acc_bbbbbbbbbb").unwrap();
+        dis.enabled = false;
+        pool.store.upsert(dis).unwrap();
+        let err = pool.acquire_specific("acc_bbbbbbbbbb", None).unwrap_err();
+        assert!(err.to_string().contains("disabled"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn pool_acquire_release_transitions() {
         let dir = tmpdir("account-pool");
         let file = dir.join("accounts.json");

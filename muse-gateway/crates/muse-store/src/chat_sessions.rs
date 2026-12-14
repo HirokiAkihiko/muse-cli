@@ -99,6 +99,9 @@ pub struct ChatSession {
     pub events: Vec<AgentEvent>,
     #[serde(default, alias = "goal")]
     pub goal: Option<GoalRun>,
+    /// Fork multichat: bound account id (`None` = auto/waterfall).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
 }
 
 fn default_title() -> String {
@@ -160,6 +163,7 @@ impl ChatSession {
             history: Vec::new(),
             events: Vec::new(),
             goal: None,
+            account_id: None,
         }
     }
 }

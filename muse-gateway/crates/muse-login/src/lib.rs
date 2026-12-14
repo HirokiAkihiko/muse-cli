@@ -147,6 +147,24 @@ pub fn show_login(
     saved_cookies: &[SavedCookie],
     clear_session: bool,
 ) -> Result<LoginResult, LoginError> {
+    show_login_with_proxy(gateway_url, admin_key, label, data_root, saved_cookies, clear_session, None)
+}
+
+/// Fork: like [`show_login`], but the WebView2 window egresses through
+/// `login_proxy` (`scheme://host:port`, no credentials — WebView2 has
+/// no proxy-auth handler here, so authenticated proxies are assigned
+/// after login; chat traffic still answers proxy auth via CDP).
+/// A separate WebView2 profile folder is used per proxy so sessions
+/// never mix across egress IPs.
+pub fn show_login_with_proxy(
+    gateway_url: &str,
+    admin_key: &str,
+    label: &str,
+    data_root: &Path,
+    saved_cookies: &[SavedCookie],
+    clear_session: bool,
+    login_proxy: Option<&str>,
+) -> Result<LoginResult, LoginError> {
     if gateway_url.trim().is_empty() {
         return Err(LoginError::InvalidInput(
             "gateway_url must not be empty".to_string(),
@@ -159,11 +177,11 @@ pub fn show_login(
         } else {
             label
         };
-        windows::show_login_impl(gateway_url, admin_key, label, data_root, saved_cookies, clear_session)
+        windows::show_login_impl(gateway_url, admin_key, label, data_root, saved_cookies, clear_session, login_proxy)
     }
     #[cfg(not(windows))]
     {
-        let _ = (admin_key, label, data_root, saved_cookies, clear_session);
+        let _ = (admin_key, label, data_root, saved_cookies, clear_session, login_proxy);
         Err(LoginError::NotImplemented(
             "the Muse sign-in window needs Windows + the Edge WebView2 runtime; \
              this platform has no WebView2 host. Run the login on the Windows \

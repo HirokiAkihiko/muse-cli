@@ -59,7 +59,7 @@ impl MuseDriver for HttpDriver {
     async fn renew_session(&self, account: Account) -> Result<SessionInfo, MuseError> {
         // .NET: Upstream.RenewSession(account.Cookies) — default
         // confirmSeconds=20, pollSeconds=2.
-        Upstream::renew_session(&account.cookies, 20.0, 2.0).await
+        Upstream::renew_session(&account.cookies, 20.0, 2.0, account.proxy.as_ref()).await
     }
 }
 

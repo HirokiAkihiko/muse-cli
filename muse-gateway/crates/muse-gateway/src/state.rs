@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use muse_core::Settings;
 use muse_store::{
-    AccountPool, ChatSessionStore, KeyStore, MediaStore, RequestLog, SkillStore, TaskStore,
+    AccountPool, ChatSessionStore, KeyStore, MediaStore, ProxyPoolStore, RequestLog, SkillStore,
+    TaskStore,
 };
 
 /// Snapshot of a session checked out of the manager for a running turn.
@@ -34,6 +35,8 @@ pub struct AppState {
     /// Agent-loop driver — adaptor over `driver` (see `adapters.rs`).
     pub agent_driver: Arc<dyn muse_agent::driver::MuseDriver>,
     pub pool: Arc<Mutex<AccountPool>>,
+    /// Fork: imported proxy pool (`proxies.json`), assignable per account.
+    pub proxies: Mutex<ProxyPoolStore>,
     pub keys: Arc<Mutex<KeyStore>>,
     pub tasks: Arc<Mutex<TaskStore>>,
     pub requests: Arc<RequestLog>,

@@ -31,8 +31,27 @@ use muse_browser::DriverFactory;
 use muse_core::Settings;
 use muse_screen::DesktopComputer;
 use muse_store::{
-    AccountPool, ChatSessionStore, KeyStore, MediaStore, RequestLog, SkillStore, TaskStore,
+    AccountPool, ChatSessionStore, KeyStore, MediaStore, ProxyPoolStore, RequestLog, SkillStore,
+    TaskStore,
 };
+
+/// DPAPI file protector (Windows) / plaintext (elsewhere), bridging
+/// `muse-core::dpapi` into the store's `Protector` trait. Fork: wired
+/// into both `accounts.json` and `proxies.json` — upstream defined the
+/// trait but never installed a protector in the gateway, so account
+/// cookies (and now proxy passwords) sat in plaintext even on Windows.
+struct DpapiProtector;
+
+impl muse_store::protect::Protector for DpapiProtector {
+    fn protect(&self, plaintext: &str) -> Result<String, muse_store::StoreError> {
+        muse_core::dpapi_protect(plaintext)
+            .map_err(|e| muse_store::StoreError::invalid(e.message))
+    }
+    fn unprotect(&self, contents: &str) -> Result<String, muse_store::StoreError> {
+        muse_core::dpapi_unprotect(contents)
+            .map_err(|e| muse_store::StoreError::invalid(e.message))
+    }
+}
 
 use crate::adapters::{AgentDriverAdapter, ScreenDriverAdapter};
 use state::AppState;
@@ -84,6 +103,9 @@ fn one_line(s: &str) -> String {
 struct LoginArgs {
     label: String,
     clear_session: bool,
+    /// Fork: proxy-pool entry id; login egresses through it and it is
+    /// assigned to the saved account afterwards.
+    proxy_id: Option<String>,
 }
 
 /// Parse `muse-gateway login` args. Accepted forms:
@@ -95,6 +117,7 @@ struct LoginArgs {
 fn parse_login_args(args: &[String]) -> Result<LoginArgs, String> {
     let mut label = "default".to_string();
     let mut clear_session = false;
+    let mut proxy_id: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -106,6 +129,14 @@ fn parse_login_args(args: &[String]) -> Result<LoginArgs, String> {
                 return Err("--label needs a value".to_string());
             }
             label = args[i].clone();
+        } else if let Some(v) = arg.strip_prefix("--proxy-id=") {
+            proxy_id = Some(v.to_string());
+        } else if arg == "--proxy-id" {
+            i += 1;
+            if i >= args.len() {
+                return Err("--proxy-id needs a value".to_string());
+            }
+            proxy_id = Some(args[i].clone());
         } else if arg == "--clear-session" {
             clear_session = true;
         } else if let Some(v) = arg.strip_prefix("--clear-session=") {
@@ -126,6 +157,7 @@ fn parse_login_args(args: &[String]) -> Result<LoginArgs, String> {
     Ok(LoginArgs {
         label,
         clear_session,
+        proxy_id,
     })
 }
 
@@ -171,14 +203,46 @@ fn format_argv(args: &[String]) -> String {
 /// override anywhere). `--clear-session` (LoginForm.cs `clearExistingSession`)
 /// drops the saved WebView session before navigating, so a different account
 /// can sign in; the gateway accounts themselves are untouched.
+/// POST /admin/accounts/{id}/proxy over loopback (std-only; cmd_login
+/// is synchronous). Best effort with a clear error.
+fn assign_proxy_via_gateway(
+    gateway_url: &str,
+    admin_key: &str,
+    account_id: &str,
+    proxy_id: &str,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let addr = gateway_url
+        .strip_prefix("http://")
+        .ok_or("gateway url is not http")?;
+    let body = format!("{{\"proxy_id\":\"{proxy_id}\"}}");
+    let req = format!(
+        "POST /admin/accounts/{account_id}/proxy HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {admin_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = std::net::TcpStream::connect(addr).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .ok();
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+    if resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200") {
+        Ok(())
+    } else {
+        Err(resp.lines().next().unwrap_or("no response").to_string())
+    }
+}
+
 fn cmd_login(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("usage: muse-gateway login [--label <label>] [--clear-session]");
+        println!("usage: muse-gateway login [--label <label>] [--clear-session] [--proxy-id <px_id>]");
         return 0;
     }
     let LoginArgs {
         label,
         clear_session,
+        proxy_id,
     } = match parse_login_args(args) {
         Ok(parsed) => parsed,
         Err(e) => {
@@ -227,6 +291,7 @@ fn cmd_login(args: &[String]) -> i32 {
         (Vec::new(), "skipped (clear-session)".to_string())
     } else {
         let mut store = muse_store::AccountStore::new(accounts_path.clone());
+        store.set_protector(Arc::new(DpapiProtector));
         match store.load() {
             Ok(()) => {
                 let count = store.all().len();
@@ -298,16 +363,46 @@ fn cmd_login(args: &[String]) -> i32 {
             clear_session
         ),
     );
-    match muse_login::show_login(
+    // Fork: resolve the login proxy from the pool (DPAPI-protected).
+    let login_proxy: Option<String> = match &proxy_id {
+        Some(pid) => {
+            let mut pool = ProxyPoolStore::with_protector(
+                settings.data_dir.join("proxies.json"),
+                Arc::new(DpapiProtector),
+            );
+            if let Err(e) = pool.load() {
+                eprintln!("muse-gateway login: cannot load proxy pool: {e}");
+                return 2;
+            }
+            match pool.get(pid) {
+                Some(entry) => Some(entry.proxy.display()),
+                None => {
+                    eprintln!("muse-gateway login: proxy '{pid}' not found in pool");
+                    return 2;
+                }
+            }
+        }
+        None => None,
+    };
+    match muse_login::show_login_with_proxy(
         &gateway_url,
         &admin_key,
         &label,
         &data_root,
         &saved_cookies,
         clear_session,
+        login_proxy.as_deref(),
     ) {
         Ok(result) => {
             println!("login complete: account {}", result.account_id);
+            if let Some(pid) = &proxy_id {
+                match assign_proxy_via_gateway(&gateway_url, &admin_key, &result.account_id, pid) {
+                    Ok(()) => println!("proxy {pid} assigned to account {}", result.account_id),
+                    Err(e) => eprintln!(
+                        "muse-gateway login: logged in, but assigning proxy {pid} failed: {e}; assign it in Settings"
+                    ),
+                }
+            }
             0
         }
         Err(e) => {
@@ -369,6 +464,7 @@ async fn main() {
         settings.account_cooldown,
         settings.pool_acquire_timeout,
     );
+    pool_inner.set_protector(Arc::new(DpapiProtector));
     // Cacat A (3 Nov 2026) — FAIL START, jangan lanjut dengan pool kosong:
     // `accounts.json` ADA tapi gagal dimuat (corrupt / DPAPI / I/O).
     // Perilaku lama ("starting with an empty pool") adalah jalur wipe-nya:
@@ -431,6 +527,14 @@ async fn main() {
         );
     }
     let pool = Arc::new(Mutex::new(pool_inner));
+    // Fork: imported proxy pool next to accounts.json, same protection.
+    let mut proxies = ProxyPoolStore::with_protector(
+        settings.data_dir.join("proxies.json"),
+        Arc::new(DpapiProtector),
+    );
+    if let Err(e) = proxies.load() {
+        eprintln!("muse-gateway: cannot load proxy pool: {e}; starting with an empty pool");
+    }
     let http_client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::limited(5))
@@ -489,6 +593,7 @@ async fn main() {
         driver: driver.clone(),
         agent_driver,
         pool: Arc::clone(&pool),
+        proxies: Mutex::new(proxies),
         keys: Arc::new(Mutex::new(keys)),
         tasks: Arc::new(Mutex::new(tasks)),
         requests: requests.clone(),
@@ -573,6 +678,7 @@ mod tests {
             LoginArgs {
                 label: "default".to_string(),
                 clear_session: true,
+                proxy_id: None,
             }
         );
         // Explicit true/false spellings.

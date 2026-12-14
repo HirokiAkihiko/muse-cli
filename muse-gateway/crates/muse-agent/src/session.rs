@@ -171,6 +171,10 @@ pub struct AgentSession {
     /// `AgentPreferences` at creation and on `apply_preferences`.
     pub read_only: bool,
     pub max_steps: Option<u32>,
+    /// Fork multichat: account this session is bound to (`None` = auto /
+    /// waterfall). Switching accounts in the UI updates this via the
+    /// chat request body; history stays with the session.
+    pub account_id: Option<String>,
     pub title: String,
     pub tools: ToolExecutor,
     pub history: Vec<Value>,
@@ -216,6 +220,7 @@ impl AgentSession {
             turbo,
             read_only: false,
             max_steps,
+            account_id: None,
             title: "New conversation".to_string(),
             tools: ToolExecutor::new(canonical, shell)?,
             history: Vec::new(),
@@ -264,6 +269,7 @@ impl AgentSession {
             "reply_language": self.reply_language,
             "turbo": self.turbo,
             "read_only": self.read_only,
+            "account_id": self.account_id,
             "running": self.running,
             "history_count": self.history.len(),
             "goal": self.goal.as_ref().map(|g| serde_json::to_value(g).unwrap_or(Value::Null)).unwrap_or(Value::Null),

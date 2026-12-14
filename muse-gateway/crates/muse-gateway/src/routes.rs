@@ -44,7 +44,7 @@ use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
@@ -56,8 +56,8 @@ use muse_agent::session::{done_event, AgentEvent};
 use muse_browser::{ChatRequest as BrowserChatRequest, ImageRequest, InputImage, VideoRequest};
 use muse_core::{ModelRegistry, ModelSpec, MuseError as CoreError, Prompt};
 use muse_store::{
-    account::missing_session_cookies, Account as StoreAccount, AccountStatus, BgTask,
-    MediaStore, ReleaseOutcome, RequestRecord,
+    account::missing_session_cookies, parse_proxy_list, Account as StoreAccount, AccountStatus,
+    BgTask, MediaStore, ProxyConfig, ReleaseOutcome, RequestRecord,
 };
 
 use crate::adapters::{
@@ -108,6 +108,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/admin/accounts/{id}/reset", post(admin_account_reset))
         .route("/admin/accounts/{id}/renew", post(admin_account_renew))
         .route("/admin/accounts/{id}/quota", get(admin_account_quota))
+        .route("/admin/accounts/{id}/proxy", post(admin_account_proxy))
+        .route("/admin/accounts/{id}/proxy/test", post(admin_account_proxy_test))
+        .route("/admin/proxies", get(admin_proxies))
+        .route("/admin/proxies/import", post(admin_proxies_import))
+        .route("/admin/proxies/{id}", delete(admin_proxy_delete))
+        .route("/admin/proxies/{id}/test", post(admin_proxy_test))
         .route("/admin/extension.zip", get(admin_extension_zip))
         .route("/admin/tasks", get(admin_tasks))
         .route("/admin/tasks/{taskId}/cancel", post(admin_task_cancel))
@@ -231,6 +237,14 @@ fn json_ok(status: StatusCode, body: Value) -> (StatusCode, Json<Value>) {
 /// Optional string field.
 fn opt_str<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
     body.get(key).and_then(|v| v.as_str())
+}
+
+/// Fork multichat: explicit account binding from a request body
+/// (`account_id`, alias `_muse_account_id`). Empty/"auto" = waterfall.
+fn bound_account_of(body: &Value) -> Option<String> {
+    muse_store::account::normalize_account_id(
+        opt_str(body, "account_id").or_else(|| opt_str(body, "_muse_account_id")),
+    )
 }
 
 /// `messages` must be a non-empty array of objects (`.NET Endpoints`).
@@ -494,7 +508,14 @@ async fn chat_completions(
     log.stream = stream;
     let hint = opt_str(&body, "user").map(|s| s.to_string());
     let account_out = Arc::clone(&log.account_id);
-    let mut rx = spawn_browser_chat(Arc::clone(&state), req, hint, "chat", account_out);
+    let mut rx = spawn_browser_chat(
+        Arc::clone(&state),
+        req,
+        hint,
+        "chat",
+        account_out,
+        bound_account_of(&body),
+    );
     if !stream {
         let mut text = String::new();
         while let Some(item) = rx.recv().await {
@@ -704,7 +725,14 @@ async fn responses(
     log.stream = stream;
     let hint = opt_str(&body, "user").map(|s| s.to_string());
     let account_out = Arc::clone(&log.account_id);
-    let mut rx = spawn_browser_chat(Arc::clone(&state), req, hint, "chat", account_out);
+    let mut rx = spawn_browser_chat(
+        Arc::clone(&state),
+        req,
+        hint,
+        "chat",
+        account_out,
+        bound_account_of(&body),
+    );
     let prompt_tokens = approx_tokens(&flat.text);
     let resp_id = new_id24("resp_");
     let msg_id = new_id24("msg_");
@@ -1680,6 +1708,233 @@ async fn admin_account_quota(
     Ok(Json(json!({"account_id": id, "quota": quota})))
 }
 
+// ---------------------------------------------------------------------------
+// Fork: proxy pool admin (import / assign / test). Passwords never leave
+// the gateway: every response uses the masked public view.
+// ---------------------------------------------------------------------------
+
+async fn admin_proxies(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let _caller = admin_auth(&state, &headers)?;
+    let proxies = state
+        .proxies
+        .lock()
+        .map_err(|_| MuseError::internal("proxy pool poisoned"))?;
+    let data: Vec<Value> = proxies.all().iter().map(|e| e.public()).collect();
+    Ok(Json(json!({"data": data})))
+}
+
+async fn admin_proxies_import(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let _caller = admin_auth(&state, &headers)?;
+    let text = opt_str(&body, "text")
+        .ok_or_else(|| MuseError::invalid("text (proxy list, one per line) is required"))?;
+    let parsed = parse_proxy_list(text);
+    let (added, skipped_existing) = {
+        let mut proxies = state
+            .proxies
+            .lock()
+            .map_err(|_| MuseError::internal("proxy pool poisoned"))?;
+        proxies.add_many(parsed.proxies)?
+    };
+    let data: Vec<Value> = {
+        let proxies = state
+            .proxies
+            .lock()
+            .map_err(|_| MuseError::internal("proxy pool poisoned"))?;
+        proxies.all().iter().map(|e| e.public()).collect()
+    };
+    Ok(Json(json!({
+        "added": added,
+        "duplicates_in_list": parsed.duplicates,
+        "already_in_pool": skipped_existing,
+        "invalid": parsed.errors.iter().map(|i| json!({
+            "line": i.line, "text": i.text, "error": i.error,
+        })).collect::<Vec<_>>(),
+        "data": data,
+    })))
+}
+
+async fn admin_proxy_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let _caller = admin_auth(&state, &headers)?;
+    let removed = {
+        let mut proxies = state
+            .proxies
+            .lock()
+            .map_err(|_| MuseError::internal("proxy pool poisoned"))?;
+        proxies.remove(&id)?
+    };
+    if !removed {
+        return Err(MuseError::not_found(format!("proxy '{id}' not found")));
+    }
+    Ok(Json(json!({"deleted": id})))
+}
+
+/// Probe one proxy: exit IP + latency through that proxy only.
+/// Fail-closed by construction — the client has no direct fallback.
+async fn probe_proxy(proxy: &ProxyConfig) -> Result<(String, u64), String> {
+    let p = reqwest::Proxy::all(proxy.url())
+        .map_err(|e| format!("invalid proxy {}: {e}", proxy.display()))?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .no_proxy()
+        .proxy(p)
+        .build()
+        .map_err(|e| format!("proxy client: {e}"))?;
+    let started = std::time::Instant::now();
+    let resp = client
+        .get("https://api.ipify.org?format=json")
+        .send()
+        .await
+        .map_err(|e| format!("proxy {} unreachable: {e}", proxy.display()))?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "proxy {} exit check HTTP {}",
+            proxy.display(),
+            resp.status()
+        ));
+    }
+    let v: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("proxy {} exit check parse: {e}", proxy.display()))?;
+    let ip = v
+        .get("ip")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "exit check returned no ip".to_string())?
+        .to_string();
+    Ok((ip, latency_ms))
+}
+
+async fn admin_proxy_test(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let _caller = admin_auth(&state, &headers)?;
+    let proxy = {
+        let proxies = state
+            .proxies
+            .lock()
+            .map_err(|_| MuseError::internal("proxy pool poisoned"))?;
+        proxies
+            .get(&id)
+            .map(|e| e.proxy.clone())
+            .ok_or_else(|| MuseError::not_found(format!("proxy '{id}' not found")))?
+    };
+    let result = probe_proxy(&proxy).await;
+    let (ok, exit_ip, latency_ms, error) = match &result {
+        Ok((ip, ms)) => (true, Some(ip.clone()), Some(*ms), None),
+        Err(e) => (false, None, None, Some(e.clone())),
+    };
+    {
+        let mut proxies = state
+            .proxies
+            .lock()
+            .map_err(|_| MuseError::internal("proxy pool poisoned"))?;
+        let _ = proxies.record_test(&id, exit_ip.clone(), latency_ms, error.clone());
+    }
+    Ok(Json(json!({
+        "id": id,
+        "proxy": proxy.display(),
+        "ok": ok,
+        "exit_ip": exit_ip,
+        "latency_ms": latency_ms,
+        "error": error,
+    })))
+}
+
+/// Assign / clear an account's proxy.
+/// Body: `{"proxy_id": "px_..."}` from the pool,
+/// `{"proxy": {scheme,host,port,username?,password?}}` ad-hoc, or
+/// `{"proxy_id": null}` / `{"proxy": null}` to clear (back to direct).
+async fn admin_account_proxy(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let _caller = admin_auth(&state, &headers)?;
+    let new_proxy: Option<ProxyConfig> = if let Some(pid) = opt_str(&body, "proxy_id") {
+        let proxies = state
+            .proxies
+            .lock()
+            .map_err(|_| MuseError::internal("proxy pool poisoned"))?;
+        Some(
+            proxies
+                .get(pid)
+                .map(|e| e.proxy.clone())
+                .ok_or_else(|| MuseError::not_found(format!("proxy '{pid}' not found")))?,
+        )
+    } else if let Some(pv) = body.get("proxy") {
+        if pv.is_null() {
+            None
+        } else {
+            Some(
+                serde_json::from_value::<ProxyConfig>(pv.clone())
+                    .map_err(|e| MuseError::invalid(format!("invalid proxy: {e}")))?,
+            )
+        }
+    } else if body.get("proxy_id").map(|v| v.is_null()).unwrap_or(false) {
+        None
+    } else {
+        return Err(MuseError::invalid(
+            "proxy_id or proxy is required (null clears the proxy)",
+        ));
+    };
+    let mut account = {
+        let pool = state.pool.lock().map_err(|_| MuseError::internal("account pool poisoned"))?;
+        pool.store
+            .get(&id)
+            .ok_or_else(|| MuseError::not_found(format!("account '{id}' not found")))?
+    };
+    account.proxy = new_proxy;
+    let saved = {
+        let mut pool = state.pool.lock().map_err(|_| MuseError::internal("account pool poisoned"))?;
+        pool.store.upsert(account)?
+    };
+    // Drop the driver's tab/context: it was created with the old egress.
+    let _ = state.driver.invalidate_account(&id).await;
+    Ok(Json(json!({"account": saved.public()})))
+}
+
+async fn admin_account_proxy_test(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let _caller = admin_auth(&state, &headers)?;
+    let account = {
+        let pool = state.pool.lock().map_err(|_| MuseError::internal("account pool poisoned"))?;
+        pool.store
+            .get(&id)
+            .ok_or_else(|| MuseError::not_found(format!("account '{id}' not found")))?
+    };
+    let Some(proxy) = account.proxy.clone() else {
+        return Ok(Json(json!({
+            "account_id": id, "ok": false, "proxy": Value::Null,
+            "error": "account has no proxy assigned (direct connection)",
+        })));
+    };
+    match probe_proxy(&proxy).await {
+        Ok((ip, ms)) => Ok(Json(json!({
+            "account_id": id, "ok": true, "proxy": proxy.display(),
+            "exit_ip": ip, "latency_ms": ms, "error": Value::Null,
+        }))),
+        Err(e) => Ok(Json(json!({
+            "account_id": id, "ok": false, "proxy": proxy.display(),
+            "exit_ip": Value::Null, "latency_ms": Value::Null, "error": e,
+        }))),
+    }
+}
+
 async fn admin_extension_zip(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let _caller = admin_auth(&state, &headers)?;
     Err(MuseError::not_found("the browser extension is not bundled with this server"))
@@ -2009,6 +2264,8 @@ async fn agent_session_create(
     let id = mgr.create(workspace, shell, model, reply_language, turbo, max_steps)?;
     let view = {
         let session = mgr.get_mut(&id)?;
+        // Fork multichat: bind the session to one account (or auto).
+        session.account_id = bound_account_of(&body);
         session
             .tools
             .set_screen(Some(Arc::clone(&state.screen_driver)));
@@ -2162,6 +2419,11 @@ async fn agent_chat(
             .map_err(|_| MuseError::not_found(format!("agent session '{id}' not found")))?;
         if session.title == "New conversation" && !prompt.trim().is_empty() {
             session.title = prompt.chars().take(60).collect();
+        }
+        // Fork multichat: a chat body carrying account_id rebinds this
+        // session only ("auto"/"" unbinds back to the waterfall).
+        if body.get("account_id").is_some() || body.get("_muse_account_id").is_some() {
+            session.account_id = bound_account_of(&body);
         }
         let mut view = session.view();
         view["running"] = Value::Bool(true);

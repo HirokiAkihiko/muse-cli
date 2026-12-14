@@ -177,6 +177,8 @@ struct LoginState {
     /// first navigation, so the user signs in with a different account
     /// (dialog "Other account"). Gateway accounts are untouched.
     clear_session: bool,
+    /// Fork: `scheme://host:port` proxy for this login window, if any.
+    login_proxy: Option<String>,
     /// Random per-login nonce (LoginForm.cs `_verificationNonce`).
     nonce: String,
     session_verified: bool,
@@ -489,16 +491,28 @@ fn execute_script(webview: &ICoreWebView2, script: &str) -> Result<(), LoginErro
 /// `CoreWebView2Environment.CreateAsync(null, <Root>\WebView2)`).
 fn create_environment(
     user_data_folder: &str,
+    login_proxy: Option<&str>,
 ) -> Result<ICoreWebView2Environment, LoginError> {
     let (tx, rx) = mpsc::channel();
     let folder = CoTaskMemPWSTR::from(user_data_folder);
     let empty = CoTaskMemPWSTR::from("");
+    // Fork: route the login window through the account's proxy via
+    // Chromium's --proxy-server switch (WebView2 additional browser
+    // arguments). Fail-closed: a dead proxy fails navigation; there
+    // is no direct-connection fallback in the login window either.
+    let options = login_proxy.map(|proxy| {
+        let mut opts = webview2_com::CoreWebView2EnvironmentOptions::default();
+        opts.set_additional_browser_arguments(format!("--proxy-server={proxy}"));
+        opts
+    });
     CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
         Box::new(move |handler| unsafe {
+            let options_ref: Option<&ICoreWebView2EnvironmentOptions> =
+                options.as_ref().map(|o| o as &ICoreWebView2EnvironmentOptions);
             CreateCoreWebView2EnvironmentWithOptions(
                 *empty.as_ref().as_pcwstr(),
                 *folder.as_ref().as_pcwstr(),
-                None::<&ICoreWebView2EnvironmentOptions>,
+                options_ref,
                 &handler,
             )
             .map_err(webview2_com::Error::WindowsError)
@@ -707,11 +721,12 @@ fn clear_all_cookies(
 fn init_webview(ptr: StatePtr) -> Result<(), LoginError> {
     let cell = unsafe { &*ptr };
     // The data root is kept in `LoginState::data_root`.
-    let (hwnd, data_root, saved, clear_session): (
+    let (hwnd, data_root, saved, clear_session, login_proxy): (
         HWND,
         std::path::PathBuf,
         Vec<SavedCookie>,
         bool,
+        Option<String>,
     ) = {
         let s = cell.borrow();
         (
@@ -719,12 +734,25 @@ fn init_webview(ptr: StatePtr) -> Result<(), LoginError> {
             s.data_root.clone(),
             s.saved_cookies.clone(),
             s.clear_session,
+            s.login_proxy.clone(),
         )
     };
-    let user_data_folder = data_root.join("WebView2");
+    // Per-proxy profile: a session created through one egress IP is
+    // never silently reused through another.
+    let profile_name = match &login_proxy {
+        Some(proxy) => {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            proxy.hash(&mut h);
+            format!("WebView2-proxy-{:08x}", (h.finish() & 0xffff_ffff) as u32)
+        }
+        None => "WebView2".to_string(),
+    };
+    let user_data_folder = data_root.join(profile_name);
     let user_data_folder = user_data_folder.to_string_lossy().into_owned();
 
-    let environment = create_environment(&user_data_folder)?;
+    let environment = create_environment(&user_data_folder, login_proxy.as_deref())?;
     let controller = create_controller(&environment, hwnd)?;
     let webview = unsafe { controller.CoreWebView2() }.map_err(win_err)?;
     unsafe {
@@ -1395,6 +1423,7 @@ pub fn show_login_impl(
     data_root: &std::path::Path,
     saved_cookies: &[SavedCookie],
     clear_session: bool,
+    login_proxy: Option<&str>,
 ) -> Result<LoginResult, LoginError> {
     // WebView2 requires an STA thread. If the caller already initialised
     // COM as MTA this fails (RPC_E_CHANGED_MODE) — the login window cannot
@@ -1404,7 +1433,7 @@ pub fn show_login_impl(
         return Err(win_err(hr.into()));
     }
     let we_initialized = hr == S_OK;
-    let result = show_login_inner(gateway_url, admin_key, label, data_root, saved_cookies, clear_session);
+    let result = show_login_inner(gateway_url, admin_key, label, data_root, saved_cookies, clear_session, login_proxy);
     if we_initialized {
         unsafe {
             CoUninitialize();
@@ -1420,6 +1449,7 @@ fn show_login_inner(
     data_root: &std::path::Path,
     saved_cookies: &[SavedCookie],
     clear_session: bool,
+    login_proxy: Option<&str>,
 ) -> Result<LoginResult, LoginError> {
     // Best effort: without this the window may render at the wrong scale on
     // high-DPI displays (the webview2-com sample does the same).
@@ -1568,6 +1598,7 @@ fn show_login_inner(
         label: label.to_string(),
         saved_cookies: saved_cookies.to_vec(),
         clear_session,
+        login_proxy: login_proxy.map(|s| s.to_string()),
         nonce: new_nonce(),
         session_verified: false,
         next_session_check: None,

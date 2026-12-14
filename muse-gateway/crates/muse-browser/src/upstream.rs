@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::error::MuseError;
-use crate::types::SessionInfo;
+use crate::types::{AccountProxy, SessionInfo};
 
 /// Port `Upstream` (.NET): konstanta + helper cookie + `RenewSession`.
 pub struct Upstream;
@@ -62,14 +62,27 @@ impl Upstream {
         cookies: &HashMap<String, String>,
         confirm_seconds: f64,
         poll_seconds: f64,
+        proxy: Option<&AccountProxy>,
     ) -> Result<SessionInfo, MuseError> {
         let mut jar: HashMap<String, String> = cookies.clone();
         let mut expires: HashMap<String, i64> = HashMap::new();
 
-        let client = reqwest::Client::builder()
+        // Fork: renew through the account's proxy when one is assigned.
+        // Fail-closed: an assigned-but-dead proxy errors the renew; the
+        // request never falls back to a direct connection.
+        let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
-            .user_agent(Self::USER_AGENT)
-            .build()?;
+            .user_agent(Self::USER_AGENT);
+        if let Some(proxy) = proxy {
+            let p = reqwest::Proxy::all(proxy.url()).map_err(|e| {
+                MuseError::internal(format!(
+                    "invalid proxy {} for account: {e}",
+                    proxy.display()
+                ))
+            })?;
+            builder = builder.no_proxy().proxy(p);
+        }
+        let client = builder.build()?;
 
         let body = Self::get_session(&client, &mut jar, &mut expires).await?;
         let obj = body.as_object().cloned().unwrap_or_default();

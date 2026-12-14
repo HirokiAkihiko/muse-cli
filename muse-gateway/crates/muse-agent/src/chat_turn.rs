@@ -649,6 +649,7 @@ async fn run_turn_inner(
                 images: images.clone(),
                 reply_language: session.reply_language.clone(),
                 session_id: Some(session.id.clone()),
+                account_id: session.account_id.clone(),
                 messages: request,
             };
             let mut forwarder = DeltaForwarder { sink: &mut *obs.sink };

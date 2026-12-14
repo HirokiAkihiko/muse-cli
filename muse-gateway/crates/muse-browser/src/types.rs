@@ -192,6 +192,66 @@ impl DriverCapabilities {
     };
 }
 
+/// Per-account proxy (fork multichat/proxy). Mirrors
+/// `muse_store::ProxyConfig`; the gateway converts between the two.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountProxy {
+    /// `socks5` / `http` / `https`.
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+impl AccountProxy {
+    /// Full URL with credentials (reqwest). Never log.
+    pub fn url(&self) -> String {
+        match (&self.username, &self.password) {
+            (Some(u), Some(p)) if !u.is_empty() => {
+                format!("{}://{}:{}@{}:{}", self.scheme, pct_encode(u), pct_encode(p), self.host, self.port)
+            }
+            (Some(u), _) if !u.is_empty() => {
+                format!("{}://{}@{}:{}", self.scheme, pct_encode(u), self.host, self.port)
+            }
+            _ => format!("{}://{}:{}", self.scheme, self.host, self.port),
+        }
+    }
+
+    /// CDP `proxyServer` value: scheme://host:port, no credentials
+    /// (proxy auth is answered via the Fetch domain instead).
+    pub fn cdp_proxy_server(&self) -> String {
+        format!("{}://{}:{}", self.scheme, self.host, self.port)
+    }
+
+    /// Safe display form without credentials.
+    pub fn display(&self) -> String {
+        self.cdp_proxy_server()
+    }
+
+    /// Identity for tab-recreate / client-cache decisions.
+    pub fn fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(self.url().as_bytes());
+        digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    }
+}
+
 /// Akun — definisi LOKAL minimal, field sesuai `Store.cs` (`Account`).
 /// HANYA field yang dipakai driver; `muse-store` akan menggantikannya
 /// dengan definisi penuh saat integrasi (lihat `TRADEOFFS.md`).
@@ -217,6 +277,9 @@ pub struct Account {
     /// `BrowserDriver` .NET: `LoadHot`/`SaveHot`).
     #[serde(default)]
     pub meta: serde_json::Map<String, serde_json::Value>,
+    /// Fork: per-account proxy. `None` = direct (upstream behaviour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<AccountProxy>,
 }
 
 impl Account {
