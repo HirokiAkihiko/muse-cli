@@ -10,6 +10,7 @@
 //! descendant enumeration is NOT ported (see the report).
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::io;
 use std::path::Path;
 use std::process::Stdio;

@@ -501,18 +501,20 @@ fn create_environment(
     // arguments). Fail-closed: a dead proxy fails navigation; there
     // is no direct-connection fallback in the login window either.
     let options = login_proxy.map(|proxy| {
-        let mut opts = webview2_com::CoreWebView2EnvironmentOptions::default();
-        opts.set_additional_browser_arguments(format!("--proxy-server={proxy}"));
-        opts
+        let opts = webview2_com::CoreWebView2EnvironmentOptions::default();
+        // SAFETY: `opts` is freshly created here and not yet shared with
+        // WebView2, so writing its UnsafeCell fields cannot race.
+        unsafe {
+            opts.set_additional_browser_arguments(format!("--proxy-server={proxy}"));
+        }
+        ICoreWebView2EnvironmentOptions::from(opts)
     });
     CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
         Box::new(move |handler| unsafe {
-            let options_ref: Option<&ICoreWebView2EnvironmentOptions> =
-                options.as_ref().map(|o| o as &ICoreWebView2EnvironmentOptions);
             CreateCoreWebView2EnvironmentWithOptions(
                 *empty.as_ref().as_pcwstr(),
                 *folder.as_ref().as_pcwstr(),
-                options_ref,
+                options.as_ref(),
                 &handler,
             )
             .map_err(webview2_com::Error::WindowsError)
