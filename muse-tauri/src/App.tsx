@@ -151,13 +151,51 @@ function App() {
    * "Not connected". */
   const accountConnected = accountsLoaded && anySavedLogin(accounts);
   const [models, setModels] = useState<string[]>(["muse-chat"]);
-  const [streaming, setStreaming] = useState(false);
-  const [streamingText, setStreamingText] = useState("");
-  const [streamingPlan, setStreamingPlan] = useState<ToolPlanAction[] | null>(null);
-  const [streamingActions, setStreamingActions] = useState<ToolActionState[] | null>(null);
-  const [streamingThoughts, setStreamingThoughts] = useState<string[]>([]);
-  const [goalActive, setGoalActive] = useState(false);
-  const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(null);
+  // Fork multichat: streaming state is PER CONVERSATION (tab), so
+  // several tabs can stream in parallel and switching tabs never
+  // disturbs a running turn. The active tab's slice is what ChatPanel
+  // renders (derived below as streaming/streamingText/...).
+  interface TurnState {
+    streaming: boolean;
+    text: string;
+    plan: ToolPlanAction[] | null;
+    actions: ToolActionState[] | null;
+    thoughts: string[];
+    goalActive: boolean;
+    pendingApproval: PendingApproval | null;
+    /** Bumped by Stop so late SSE events cannot overwrite the message. */
+    token: number;
+    startedAt: number;
+    assistantId: string | null;
+  }
+  const emptyTurn: TurnState = {
+    streaming: false, text: "", plan: null, actions: null, thoughts: [],
+    goalActive: false, pendingApproval: null, token: 0, startedAt: 0, assistantId: null,
+  };
+  const [turns, setTurns] = useState<Record<string, TurnState>>({});
+  const turnsRef = useRef<Record<string, TurnState>>({});
+  const patchTurn = useCallback(
+    (convId: string, patch: Partial<TurnState> | ((cur: TurnState) => Partial<TurnState>)) => {
+      setTurns((prev) => {
+        const cur = prev[convId] ?? emptyTurn;
+        const next = { ...prev, [convId]: { ...cur, ...(typeof patch === "function" ? patch(cur) : patch) } };
+        turnsRef.current = next;
+        return next;
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+  // Open multichat tabs (conversation ids) + finished-reply badges.
+  const [openTabs, setOpenTabs] = useState<string[]>(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem("muse.openTabs.v1") ?? "[]") as unknown;
+      return Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string") : [];
+    } catch { return []; }
+  });
+  const [unreadTabs, setUnreadTabs] = useState<Record<string, boolean>>({});
+  // Composer drafts per tab (text + attachments), restored on switch.
+  const draftsRef = useRef<Record<string, { text: string; attachments: Attachment[] }>>({});
   const [filesVersion, setFilesVersion] = useState(0);
   // Existing project files are previewed in the right editor from
   // actual prepared edit events. New files still type in chat cards.
@@ -201,29 +239,28 @@ function App() {
   convsRef.current = conversations;
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
-  const streamingRef = useRef(streaming);
+  const activeTurn = activeId ? turns[activeId] : undefined;
+  const streaming = !!activeTurn?.streaming;
+  const streamingText = activeTurn?.text ?? "";
+  const streamingPlan = activeTurn?.plan ?? null;
+  const streamingActions = activeTurn?.actions ?? null;
+  const streamingThoughts = activeTurn?.thoughts ?? [];
+  const goalActive = !!activeTurn?.goalActive;
+  const pendingApproval = activeTurn?.pendingApproval ?? null;
+  const streamingRef = useRef(false);
   streamingRef.current = streaming;
-  const streamingTextRef = useRef(streamingText);
-  streamingTextRef.current = streamingText;
   // What the typewriter has actually typed so far (mirrored by
   // ChatPanel on every tick). Stop saves THIS into the message, not the
   // full streamed text — otherwise the saved message would jump ahead of
   // what the user saw typed. Falls back to streamingText when nothing
   // was typed yet (Stop pressed within ~16 ms of the first delta).
   const streamingDisplayedRef = useRef("");
-  const streamingThoughtsRef = useRef(streamingThoughts);
-  streamingThoughtsRef.current = streamingThoughts;
   const settingsOpenRef = useRef(settingsOpen);
   settingsOpenRef.current = settingsOpen;
   const loginOpenRef = useRef(loginOpen);
   loginOpenRef.current = loginOpen;
 
-  // Per-turn token: stopTurn() bumps it so a late SSE event / rejection
-  // from the cancelled turn can never overwrite the stopped message.
-  const turnTokenRef = useRef(0);
-  const turnStartedAtRef = useRef(0);
-  const turnAssistantIdRef = useRef<string | null>(null);
-  const turnConvIdRef = useRef<string | null>(null);
+  // (Per-turn token/startedAt/assistantId now live in TurnState.)
   // C13 — editor saves waiting to be prepended to the next agent prompt.
   const editorContextRef = useRef<string[]>([]);
   // C8 — the editor's dirty state, mirrored to Rust (set_editor_dirty) so
@@ -273,6 +310,7 @@ function App() {
     convWsRef.current = next;
     const list = loadConversations(next);
     setConversations(list);
+    setOpenTabs(list.length > 0 ? [list[0].id] : []);
     setActiveId(list.length > 0 ? list[0].id : null);
   }, [settings.workspacePath]);
 
@@ -286,8 +324,6 @@ function App() {
       /* storage unavailable — sessions just won't survive reload */
     }
   };
-  const pendingApprovalRef = useRef<PendingApproval | null>(null);
-  pendingApprovalRef.current = pendingApproval;
 
   // I2 — Light theme: applied on <html> so Radix portals (dialogs)
   // outside the App root get themed too. Palette in App.css.
@@ -592,9 +628,35 @@ function App() {
     const c = newConversation();
     c.model = settingsRef.current.model;
     setConversations((prev) => [c, ...prev]);
+    setOpenTabs((prev) => (prev.includes(c.id) ? prev : [...prev, c.id]));
     setActiveId(c.id);
     return c;
   }, []);
+
+  // Fork multichat tab helpers. Closing a tab never deletes the
+  // conversation; it stays in the sidebar.
+  const openTab = useCallback((id: string) => {
+    setOpenTabs((prev) => (prev.includes(id) ? prev : [...prev, id]));
+    setUnreadTabs((prev) => (prev[id] ? { ...prev, [id]: false } : prev));
+  }, []);
+  const closeTab = useCallback((id: string) => {
+    setOpenTabs((prev) => {
+      const idx = prev.indexOf(id);
+      const next = prev.filter((x) => x !== id);
+      if (activeIdRef.current === id) {
+        setActiveId(next[Math.min(idx, next.length - 1)] ?? null);
+      }
+      return next;
+    });
+  }, []);
+  useEffect(() => {
+    try { localStorage.setItem("muse.openTabs.v1", JSON.stringify(openTabs)); } catch { /* ignore */ }
+  }, [openTabs]);
+  useEffect(() => {
+    try {
+      if (activeId) localStorage.setItem("muse.activeTab.v1", activeId);
+    } catch { /* ignore */ }
+  }, [activeId]);
 
   const updateConversation = useCallback((id: string, fn: (c: Conversation) => Conversation) => {
     setConversations((prev) => prev.map((c) => (c.id === id ? fn(c) : c)));
@@ -605,33 +667,34 @@ function App() {
   // conversation stored with muse-image/muse-video must not bring
   // that model back.
   const selectConversation = useCallback((id: string) => {
+    openTab(id);
     setActiveId(id);
     const conv = convsRef.current.find((c) => c.id === id);
     if (conv?.model && conv.model !== settingsRef.current.model) {
       setSettings((s) => ({ ...s, model: "muse-chat" }));
     }
-  }, []);
+  }, [openTab]);
 
   // A12 — Stop the running turn (button + Esc). Cancels server-side,
   // marks the assistant message cancelled, and invalidates the turn so
   // late SSE events cannot overwrite it.
   const stopTurn = useCallback(async () => {
-    if (!streamingRef.current) return;
-    ++turnTokenRef.current; // invalidate the running turn's finish()
-    const convId = turnConvIdRef.current;
-    const assistantId = turnAssistantIdRef.current;
-    const session = convId ? agentSessionsRef.current[convId] : undefined;
-    setStreaming(false);
-    setStreamingText("");
-    setStreamingPlan(null);
-    setStreamingActions(null);
-    setPendingApproval(null);
-    setGoalActive(false);
+    // Fork multichat: Stop/Esc affects only the ACTIVE tab's turn.
+    const convId = activeIdRef.current;
+    const turn = convId ? turnsRef.current[convId] : undefined;
+    if (!convId || !turn?.streaming) return;
+    const assistantId = turn.assistantId;
+    const session = agentSessionsRef.current[convId];
+    patchTurn(convId, (cur) => ({
+      token: cur.token + 1, // invalidate the running turn's finish()
+      streaming: false, text: "", plan: null, actions: null,
+      pendingApproval: null, goalActive: false,
+    }));
     // Save what was actually typed so far (see streamingDisplayedRef) —
     // the full streamed text may be ahead of the typewriter animation.
-    const text = streamingDisplayedRef.current || streamingTextRef.current;
-    const thoughts = [...streamingThoughtsRef.current];
-    const seconds = turnStartedAtRef.current > 0 ? (Date.now() - turnStartedAtRef.current) / 1000 : undefined;
+    const text = streamingDisplayedRef.current || turn.text;
+    const thoughts = [...turn.thoughts];
+    const seconds = turn.startedAt > 0 ? (Date.now() - turn.startedAt) / 1000 : undefined;
     if (convId && assistantId) {
       updateConversation(convId, (c) => ({
         ...c,
@@ -656,7 +719,7 @@ function App() {
         /* turn is already stopped locally; server cancel is best-effort */
       }
     }
-  }, [effectiveBase, updateConversation]);
+  }, [effectiveBase, patchTurn, updateConversation]);
 
   // K2 — Esc stops the running turn (WinForms ProcessCmdKey Esc).
   useEffect(() => {
@@ -747,18 +810,27 @@ function App() {
         updatedAt: Date.now(),
         messages: [...c.messages, userMsg, assistantMsg],
       }));
+      openTab(conv.id);
       setActiveId(conv.id);
-      setStreaming(true);
-      setStreamingText("");
-      setStreamingPlan(null);
-      setStreamingActions(null);
-      setStreamingThoughts([]);
-      setPendingApproval(null);
-      setGoalActive(/^\s*\/goal(\s|$)/i.test(text));
-      const token = ++turnTokenRef.current;
-      turnStartedAtRef.current = Date.now();
-      turnAssistantIdRef.current = assistantMsg.id;
-      turnConvIdRef.current = conv.id;
+      // Fork multichat: every setter below targets THIS conversation's
+      // turn slice, so the stream keeps running correctly even when
+      // the user switches to another tab mid-turn.
+      const setStreamingText = (v: string | ((prev: string) => string)) =>
+        patchTurn(conv.id, (cur) => ({ text: typeof v === "function" ? v(cur.text) : v }));
+      const setStreamingActions = (
+        v: ToolActionState[] | null | ((prev: ToolActionState[] | null) => ToolActionState[] | null),
+      ) => patchTurn(conv.id, (cur) => ({ actions: typeof v === "function" ? v(cur.actions) : v }));
+      const setStreamingThoughts = (v: string[] | ((prev: string[]) => string[])) =>
+        patchTurn(conv.id, (cur) => ({ thoughts: typeof v === "function" ? v(cur.thoughts) : v }));
+      const setPendingApproval = (v: PendingApproval | null) =>
+        patchTurn(conv.id, { pendingApproval: v });
+      const setGoalActive = (v: boolean) => patchTurn(conv.id, { goalActive: v });
+      const token = (turnsRef.current[conv.id]?.token ?? 0) + 1;
+      patchTurn(conv.id, {
+        streaming: true, text: "", plan: null, actions: null, thoughts: [],
+        pendingApproval: null, goalActive: /^\s*\/goal(\s|$)/i.test(text),
+        token, startedAt: Date.now(), assistantId: assistantMsg.id,
+      });
 
       // Prompt for this turn: user text + inlined text attachments. The
       // agent server keeps its own history, so only this turn is sent.
@@ -788,15 +860,18 @@ function App() {
         actions?: ToolActionState[],
         turnStatus?: string,
       ) => {
-        if (token !== turnTokenRef.current) return; // superseded (Stop)
-        const seconds = (Date.now() - turnStartedAtRef.current) / 1000;
-        const thoughts = [...streamingThoughtsRef.current];
-        setStreaming(false);
-        setStreamingText("");
-        setStreamingPlan(null);
-        setStreamingActions(null);
-        setPendingApproval(null);
-        setGoalActive(false);
+        if (token !== turnsRef.current[conv.id]?.token) return; // superseded (Stop)
+        const startedAt = turnsRef.current[conv.id]?.startedAt ?? Date.now();
+        const seconds = (Date.now() - startedAt) / 1000;
+        const thoughts = [...(turnsRef.current[conv.id]?.thoughts ?? [])];
+        patchTurn(conv.id, {
+          streaming: false, text: "", plan: null, actions: null,
+          pendingApproval: null, goalActive: false,
+        });
+        // Finished while another tab was active: badge this tab.
+        if (activeIdRef.current !== conv.id) {
+          setUnreadTabs((prev) => ({ ...prev, [conv.id]: true }));
+        }
         if (error) {
           // A16 — keep the draft so a failed send does not eat the text.
           setFailedDraft({ text, at: Date.now() });
@@ -852,6 +927,7 @@ function App() {
             messages: history,
             conversationId: conv.id,
             replyLanguage,
+            accountId: conv.accountId,
           },
           {
             onDelta: (full) => setStreamingText(streamingReplyDisplay(full)),
@@ -959,6 +1035,7 @@ function App() {
             model: settingsRef.current.model,
             replyLanguage,
             turbo: settingsRef.current.turboMode === "turbo",
+            accountId: conv.accountId,
           });
           cached = { id: session.session_id, workspace };
           agentSessionsRef.current[conv.id] = cached;
@@ -997,7 +1074,12 @@ function App() {
             effectiveBase,
             settingsRef.current.apiKey,
             sessionId,
-            { prompt, images, replyLanguage, turbo: settingsRef.current.turboMode === "turbo" },
+            {
+              prompt, images, replyLanguage,
+              turbo: settingsRef.current.turboMode === "turbo",
+              // Always send the binding so switching back to Auto unbinds.
+              accountId: conv.accountId ?? "auto",
+            },
             {
               onEvent: (ev: AgentTurnEvent) => {
                 switch (ev.event) {
@@ -1204,7 +1286,7 @@ function App() {
             finish(finalText, null, undefined, undefined, [...actions]);
           }
       } catch (e) {
-        if (token !== turnTokenRef.current) return true; // stopped meanwhile — turn was accepted, draft already sent
+        if (token !== turnsRef.current[conv.id]?.token) return true; // stopped meanwhile — turn was accepted, draft already sent
         if (isAgentMissing(e)) {
           // Old gateway without /v1/agent/* — fall back to plain chat once.
           // Drop the cached session too: a 404 can also mean the server
@@ -1219,32 +1301,35 @@ function App() {
       }
       return true;
     },
-    [active, createConversation, effectiveBase, updateConversation],
+    [active, createConversation, effectiveBase, openTab, patchTurn, updateConversation],
   );
 
   const handleApprove = useCallback(
     async (approvalId: string, approved: boolean) => {
-      const approval = pendingApprovalRef.current;
-      const convId = activeId;
-      if (!approval || approval.approvalId !== approvalId || !convId) return;
+      const convId = Object.keys(turnsRef.current).find(
+        (id) => turnsRef.current[id]?.pendingApproval?.approvalId === approvalId,
+      );
+      if (!convId) return;
       const session = agentSessionsRef.current[convId];
       if (!session) return;
-      setStreamingActions((prev) =>
-        (prev ?? []).map((a) =>
+      patchTurn(convId, (cur) => ({
+        actions: (cur.actions ?? []).map((a) =>
           a.approvalId === approvalId
             ? { ...a, status: approved ? "running" : "denied" }
             : a,
         ),
-      );
-      setPendingApproval(null);
+        pendingApproval: null,
+      }));
       try {
         await approveAgentTool(effectiveBase, settingsRef.current.apiKey, session.id, approvalId, approved);
       } catch (e) {
         // The turn may already have moved on; surface it on the message.
-        setStreamingText((prev) => `${prev}\n[approval error: ${e instanceof Error ? e.message : String(e)}]`);
+        patchTurn(convId, (cur) => ({
+          text: `${cur.text}\n[approval error: ${e instanceof Error ? e.message : String(e)}]`,
+        }));
       }
     },
-    [activeId, effectiveBase],
+    [effectiveBase, patchTurn],
   );
 
   // J1 — deny the pending action AND stop the whole turn.
@@ -1444,10 +1529,11 @@ function App() {
               // non-empty).
               const remaining = convsRef.current.filter((c) => c.id !== id);
               setConversations(remaining);
+              setOpenTabs((prev) => prev.filter((x) => x !== id));
               if (remaining.length === 0) {
                 saveConversations([], convWsRef.current, { allowEmptyOverwrite: true });
               }
-              if (activeId === id) setActiveId(null);
+              if (activeId === id) setActiveId(remaining[0]?.id ?? null);
             }}
             models={models}
             model={settings.model}
@@ -1474,7 +1560,81 @@ function App() {
         </ResizablePanel>
         <ResizableHandle withHandle className="bg-[#343541]" />
         <ResizablePanel defaultSize={59} minSize={30} className="min-h-0">
+          <div className="flex h-full min-h-0 flex-col">
+          {/* Fork multichat tab bar: one tab per open conversation,
+              each bound to its own account (picker in the chat header).
+              Streaming tabs keep running in the background; a dot marks
+              a reply that finished while another tab was active. */}
+          <div className="flex items-center gap-1 overflow-x-auto border-b border-[#343541] bg-[#1D1D26] px-2 py-1">
+            {(openTabs.filter((id) => conversations.some((c) => c.id === id)).length > 0
+              ? openTabs.filter((id) => conversations.some((c) => c.id === id))
+              : activeId
+                ? [activeId]
+                : []
+            ).map((id) => {
+              const conv = conversations.find((c) => c.id === id);
+              if (!conv) return null;
+              const acct = conv.accountId
+                ? accounts.find((a) => a.id === conv.accountId)
+                : undefined;
+              const isActive = id === activeId;
+              return (
+                <div
+                  key={id}
+                  className={`group flex max-w-[220px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 text-[12px] ${
+                    isActive ? "bg-[#292A34] text-[#F5F5F7]" : "text-[#A1A1AA] hover:bg-[#23242F]"
+                  }`}
+                  onClick={() => selectConversation(id)}
+                  title={acct ? `${conv.title} — ${acct.label ?? acct.id}` : conv.title}
+                >
+                  {turns[id]?.streaming ? (
+                    <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[#3867F5]" />
+                  ) : unreadTabs[id] ? (
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400" title={t(lang, "tabFinished")} />
+                  ) : null}
+                  <span className="truncate">{conv.title}</span>
+                  {acct && (
+                    <span className="shrink-0 rounded bg-[#3867F5]/20 px-1 text-[10px] text-[#8aa8ff]">
+                      {acct.label ?? acct.id}
+                    </span>
+                  )}
+                  <button
+                    className="shrink-0 rounded p-0.5 opacity-0 hover:bg-[#343541] group-hover:opacity-100"
+                    aria-label={t(lang, "closeTab")}
+                    title={t(lang, "closeTab")}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeTab(id);
+                    }}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              );
+            })}
+            <button
+              className="shrink-0 rounded-md px-2 py-1 text-[12px] text-[#A1A1AA] hover:bg-[#23242F] hover:text-white"
+              onClick={() => createConversation()}
+              title={t(lang, "newConversation")}
+            >
+              +
+            </button>
+          </div>
+          <div className="min-h-0 flex-1">
           <ChatPanel
+            key={activeId ?? "none"}
+            accounts={accounts}
+            accountId={active?.accountId}
+            onAccountChange={(accountId) => {
+              if (activeId) {
+                updateConversation(activeId, (c) => ({ ...c, accountId }));
+              }
+            }}
+            initialDraft={activeId ? draftsRef.current[activeId]?.text ?? "" : ""}
+            initialAttachments={activeId ? draftsRef.current[activeId]?.attachments ?? [] : []}
+            onDraftChange={(text, attachments) => {
+              if (activeId) draftsRef.current[activeId] = { text, attachments };
+            }}
             lang={lang}
             conversation={active}
             streaming={streaming}
@@ -1508,6 +1668,8 @@ function App() {
             composerPrefill={composerPrefill}
             model={settings.model}
           />
+          </div>
+          </div>
         </ResizablePanel>
         <ResizableHandle withHandle className="bg-[#343541]" />
         {rightCollapsed ? (

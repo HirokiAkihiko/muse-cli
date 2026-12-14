@@ -3,7 +3,7 @@
 // are used here. Auth: `Authorization: Bearer <key>` (or X-Api-Key).
 // No secret is ever hardcoded; keys come from Settings (localStorage).
 
-import type { GatewayAccount } from "./types";
+import type { GatewayAccount, ProxyEntry, ProxyImportResult, ProxyTestResult } from "./types";
 
 export interface GatewayError {
   status: number;
@@ -85,6 +85,8 @@ export async function streamChatCompletion(
     messages: ChatTurn[];
     conversationId: string;
     replyLanguage: "Bahasa Indonesia" | "English";
+    /** Fork multichat: pin this chat to one account (undefined = auto). */
+    accountId?: string;
   },
   cb: StreamCallbacks,
 ): Promise<void> {
@@ -98,6 +100,7 @@ export async function streamChatCompletion(
         messages: opts.messages,
         stream: true,
         user: opts.conversationId,
+        account_id: opts.accountId || undefined,
         _muse_reply_language: opts.replyLanguage,
         _muse_local_tools: false,
       }),
@@ -362,7 +365,7 @@ async function agentFetch<T>(baseUrl: string, apiKey: string, path: string, init
 export function createAgentSession(
   baseUrl: string,
   apiKey: string,
-  opts: { workspace: string; shell?: string; model?: string; replyLanguage?: string; turbo?: boolean; maxSteps?: number },
+  opts: { workspace: string; shell?: string; model?: string; replyLanguage?: string; turbo?: boolean; maxSteps?: number; accountId?: string },
 ): Promise<AgentSessionView> {
   return agentFetch<AgentSessionView>(baseUrl, apiKey, "/v1/agent/sessions", {
     method: "POST",
@@ -373,6 +376,7 @@ export function createAgentSession(
       reply_language: opts.replyLanguage || undefined,
       turbo: opts.turbo,
       max_steps: opts.maxSteps,
+      account_id: opts.accountId || undefined,
     }),
   });
 }
@@ -562,6 +566,8 @@ export async function streamAgentTurn(
     replyLanguage?: string;
     turbo?: boolean;
     stream?: boolean;
+    /** Fork multichat: (re)bind the session to this account ("auto" unbinds). */
+    accountId?: string;
   },
   cb: AgentTurnCallbacks,
 ): Promise<void> {
@@ -576,6 +582,7 @@ export async function streamAgentTurn(
         reply_language: opts.replyLanguage,
         turbo: opts.turbo,
         stream: opts.stream ?? true,
+        account_id: opts.accountId ?? undefined,
       }),
     });
   } catch (e) {
@@ -619,4 +626,35 @@ export async function streamAgentTurn(
   } catch (e) {
     cb.onError(`Stream interrupted: ${String(e)}`);
   }
+}
+
+// --- Fork: proxy pool admin (/admin/proxies) ----------------------------
+// Passwords never come back from the gateway; entries are masked.
+
+export async function fetchProxies(baseUrl: string, adminKey: string): Promise<ProxyEntry[]> {
+  const body = await adminGet<{ data?: ProxyEntry[] }>(baseUrl, adminKey, "/admin/proxies");
+  return Array.isArray(body?.data) ? body.data : [];
+}
+
+export function importProxies(baseUrl: string, adminKey: string, text: string) {
+  return adminWrite<ProxyImportResult>(baseUrl, adminKey, "/admin/proxies/import", "POST", { text });
+}
+
+export function deleteProxy(baseUrl: string, adminKey: string, proxyId: string) {
+  return adminWrite<unknown>(baseUrl, adminKey, `/admin/proxies/${encodeURIComponent(proxyId)}`, "DELETE");
+}
+
+export function testProxy(baseUrl: string, adminKey: string, proxyId: string) {
+  return adminWrite<ProxyTestResult>(baseUrl, adminKey, `/admin/proxies/${encodeURIComponent(proxyId)}/test`, "POST", {});
+}
+
+/** Assign a pool proxy to an account, or clear it with null (direct). */
+export function setAccountProxy(baseUrl: string, adminKey: string, accountId: string, proxyId: string | null) {
+  return adminWrite<unknown>(baseUrl, adminKey, `/admin/accounts/${encodeURIComponent(accountId)}/proxy`, "POST", {
+    proxy_id: proxyId,
+  });
+}
+
+export function testAccountProxy(baseUrl: string, adminKey: string, accountId: string) {
+  return adminWrite<ProxyTestResult>(baseUrl, adminKey, `/admin/accounts/${encodeURIComponent(accountId)}/proxy/test`, "POST", {});
 }

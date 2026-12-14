@@ -111,6 +111,7 @@ struct LoginState(Mutex<Option<LoginChild>>);
 struct LoginChild {
     child: Child,
     clear_session: bool,
+    proxy_id: Option<String>,
 }
 
 /// C8 — close guard: the editor reports its dirty state here (via
@@ -582,8 +583,11 @@ fn start_login(
     label: Option<String>,
     driver: Option<String>,
     clear_session: Option<bool>,
+    // Fork: proxy-pool entry id; JS must pass `proxyId` (camelCase).
+    proxy_id: Option<String>,
 ) -> Result<LoginStatus, String> {
     let want_clear = clear_session.unwrap_or(false);
+    let want_proxy = proxy_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     {
         let mut login = login_state
             .0
@@ -598,7 +602,7 @@ fn start_login(
                 // FRESH sign-in and would get "langsung masuk" instead).
                 // On a mode mismatch, kill the old window and launch the
                 // requested mode below, so the mode can never miss.
-                if entry.clear_session == want_clear {
+                if entry.clear_session == want_clear && entry.proxy_id == want_proxy {
                     return Ok(LoginStatus { launched: false, already_open: true, pid: Some(entry.child.id()) });
                 }
                 let _ = entry.child.kill();
@@ -633,6 +637,9 @@ fn start_login(
     if want_clear {
         cmd.arg("--clear-session");
     }
+    if let Some(pid) = &want_proxy {
+        cmd.arg("--proxy-id").arg(pid);
+    }
     cmd.env("MUSE2API_PORT", port.to_string())
         .env("MUSE2API_API_KEY", &api_key)
         .env("MUSE2API_DATA_DIR", &data_dir)
@@ -666,7 +673,7 @@ fn start_login(
         .0
         .lock()
         .map_err(|e| format!("login state poisoned: {e}"))?;
-    *login = Some(LoginChild { child, clear_session: want_clear });
+    *login = Some(LoginChild { child, clear_session: want_clear, proxy_id: want_proxy });
     Ok(LoginStatus { launched: true, already_open: false, pid: Some(pid) })
 }
 

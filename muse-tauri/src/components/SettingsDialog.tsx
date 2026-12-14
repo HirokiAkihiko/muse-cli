@@ -30,7 +30,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import type { AgentSkill, GatewayAccount, GatewayKey, LocalSkill, MuseDriver, Settings, TurboMode, UiLanguage } from "@/lib/types";
+import type { AgentSkill, GatewayAccount, GatewayKey, LocalSkill, MuseDriver, ProxyEntry, Settings, TurboMode, UiLanguage } from "@/lib/types";
 import {
   createApiKey,
   deleteAccount,
@@ -44,8 +44,14 @@ import {
   anySavedLogin,
   importAgentSkill,
   lastUsedAccountLabel,
+  deleteProxy,
+  fetchProxies,
+  importProxies,
   renewAccount,
   setAccountEnabled,
+  setAccountProxy,
+  testAccountProxy,
+  testProxy,
   setAgentSkillEnabled,
   setKeyRevoked,
   unwrapData,
@@ -163,6 +169,12 @@ export function SettingsDialog(props: Props) {
   const [adminLoading, setAdminLoading] = useState(false);
   const [adminStatus, setAdminStatus] = useState<string | null>(null);
   const [quotaInfo, setQuotaInfo] = useState<Record<string, string>>({});
+  // Fork: proxy pool + import box + per-proxy test results.
+  const [proxies, setProxies] = useState<ProxyEntry[]>([]);
+  const [proxyImportText, setProxyImportText] = useState("");
+  const [proxyMsg, setProxyMsg] = useState<string | null>(null);
+  const [proxyTesting, setProxyTesting] = useState<string | null>(null);
+  const proxyFileRef = useRef<HTMLInputElement>(null);
   const [newKeyPlain, setNewKeyPlain] = useState<string | null>(null);
   const [newKeyCopied, setNewKeyCopied] = useState(false);
   const [skills, setSkills] = useState<LocalSkill[]>(() => loadSkills());
@@ -282,6 +294,8 @@ export function SettingsDialog(props: Props) {
       setAccounts((unwrapData<GatewayAccount[]>(acc) ?? []) as GatewayAccount[]);
       setKeys((unwrapData<GatewayKey[]>(k) ?? []) as GatewayKey[]);
       setAccountsLoaded(true);
+      // Fork: proxy pool (older gateways 404 — keep the empty list).
+      try { setProxies(await fetchProxies(liveBase, key)); } catch { /* no proxy endpoints */ }
     } catch (e) {
       // Keep the old list (WinForms leaves the list on a failed GET) and
       // report the failure; accountsLoaded stays as it was, so a failed
@@ -362,6 +376,68 @@ export function SettingsDialog(props: Props) {
       await loadAdmin();
     } catch (e) {
       setAdminError(String(e));
+    }
+  };
+
+  // Fork: proxy import / assign / test.
+  const doImportProxies = async (text: string) => {
+    if (!text.trim()) return;
+    try {
+      const key = await syncApiKey();
+      const res = await importProxies(liveBase, key, text);
+      setProxies(res.data);
+      const invalidNote = res.invalid.length > 0
+        ? ` · ${res.invalid.length} invalid (line ${res.invalid.map((i) => i.line).join(", ")})`
+        : "";
+      setProxyMsg(
+        `+${res.added} · ${res.duplicates_in_list + res.already_in_pool} duplicate${invalidNote}`,
+      );
+      setProxyImportText("");
+    } catch (e) {
+      setProxyMsg(String(e));
+    }
+  };
+  const doTestProxy = async (id: string) => {
+    setProxyTesting(id);
+    try {
+      const key = await syncApiKey();
+      const res = await testProxy(liveBase, key, id);
+      setProxyMsg(res.ok ? `${res.proxy} → ${res.exit_ip} (${res.latency_ms} ms)` : `${res.proxy}: ${res.error}`);
+      setProxies(await fetchProxies(liveBase, key));
+    } catch (e) {
+      setProxyMsg(String(e));
+    } finally {
+      setProxyTesting(null);
+    }
+  };
+  const doAssignProxy = async (accountId: string, proxyId: string | null) => {
+    try {
+      const key = await syncApiKey();
+      await setAccountProxy(liveBase, key, accountId, proxyId);
+      await loadAdmin(key);
+    } catch (e) {
+      setProxyMsg(String(e));
+    }
+  };
+  const doTestAccountProxy = async (a: GatewayAccount) => {
+    setProxyTesting(a.id);
+    try {
+      const key = await syncApiKey();
+      const res = await testAccountProxy(liveBase, key, a.id);
+      setProxyMsg(res.ok ? `${a.label ?? a.id} → ${res.exit_ip} (${res.latency_ms} ms)` : `${a.label ?? a.id}: ${res.error}`);
+    } catch (e) {
+      setProxyMsg(String(e));
+    } finally {
+      setProxyTesting(null);
+    }
+  };
+  const doDeleteProxy = async (id: string) => {
+    try {
+      const key = await syncApiKey();
+      await deleteProxy(liveBase, key, id);
+      setProxies(await fetchProxies(liveBase, key));
+    } catch (e) {
+      setProxyMsg(String(e));
     }
   };
 
@@ -648,6 +724,22 @@ export function SettingsDialog(props: Props) {
                         <Button size="sm" variant="outline" className="h-6 border-[#343541] px-2 text-[11px]" onClick={() => void renewOneAccount(a)}>
                           {t(lang, "renew")}
                         </Button>
+                        <select
+                          className="h-6 max-w-[220px] rounded border border-[#343541] bg-[#292A34] px-1 text-[11px]"
+                          title={t(lang, "proxies")}
+                          value={proxies.find((px) => a.proxy && px.proxy.display === a.proxy.display)?.id ?? ""}
+                          onChange={(e) => void doAssignProxy(a.id, e.target.value || null)}
+                        >
+                          <option value="">{t(lang, "proxyAssignNone")}</option>
+                          {proxies.map((px) => (
+                            <option key={px.id} value={px.id}>{px.proxy.display}</option>
+                          ))}
+                        </select>
+                        {a.proxy && (
+                          <Button size="sm" variant="outline" className="h-6 border-[#343541] px-2 text-[11px]" disabled={proxyTesting === a.id} onClick={() => void doTestAccountProxy(a)}>
+                            {proxyTesting === a.id ? t(lang, "proxyTesting") : `${t(lang, "proxyTest")} ${a.proxy.display}`}
+                          </Button>
+                        )}
                         <Button
                           size="sm"
                           variant="outline"
@@ -729,6 +821,80 @@ export function SettingsDialog(props: Props) {
                     </li>
                   ))}
                 </ul>
+          </section>
+
+
+          {/* Fork: proxy pool (per-account egress, fail-closed) */}
+          <section>
+            <h3 className="mb-1 font-semibold">{t(lang, "proxies")}</h3>
+            <p className="mb-2 text-[12px] text-[#A1A1AA]">{t(lang, "proxiesDesc")}</p>
+            <textarea
+              value={proxyImportText}
+              onChange={(e) => setProxyImportText(e.currentTarget.value)}
+              placeholder={t(lang, "proxyImportPlaceholder")}
+              rows={4}
+              className="w-full rounded-md border border-[#343541] bg-[#292A34] px-2 py-2 font-mono text-[12px]"
+            />
+            <div className="mt-1.5 flex gap-1.5">
+              <Button size="sm" className="bg-[#3867F5] text-white hover:bg-[#2f5ae0]" disabled={!proxyImportText.trim()} onClick={() => void doImportProxies(proxyImportText)}>
+                {t(lang, "proxyImport")}
+              </Button>
+              <Button size="sm" variant="outline" className="border-[#343541]" onClick={() => proxyFileRef.current?.click()}>
+                {t(lang, "proxyImportFile")}
+              </Button>
+              <input
+                ref={proxyFileRef}
+                type="file"
+                accept=".txt,text/plain"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.currentTarget.files?.[0];
+                  if (f) void f.text().then((text) => doImportProxies(text));
+                  e.currentTarget.value = "";
+                }}
+              />
+            </div>
+            {proxyMsg && <p className="mt-1.5 text-[12px] text-[#A1A1AA]">{proxyMsg}</p>}
+            {proxies.length === 0 ? (
+              <p className="mt-2 text-[12px] text-[#71717A]">{t(lang, "proxyPoolEmpty")}</p>
+            ) : (
+              <ul className="mt-2 space-y-1">
+                {proxies.map((px) => {
+                  const assignedTo = accounts.filter(
+                    (a) => a.proxy && a.proxy.display === px.proxy.display,
+                  );
+                  return (
+                    <li key={px.id} className="rounded border border-[#343541] bg-[#292A34] px-2.5 py-1.5 text-[12px]">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono">{px.proxy.display}</span>
+                        {px.proxy.username && <span className="text-[#71717A]">({px.proxy.username})</span>}
+                        {assignedTo.length > 0 && (
+                          <span className="rounded bg-[#3867F5]/20 px-1 text-[10px] text-[#8aa8ff]">
+                            {assignedTo.map((a) => a.label ?? a.id).join(", ")}
+                            {assignedTo.length > 1 ? ` · ${t(lang, "proxySharedWarning")}` : ""}
+                          </span>
+                        )}
+                        <span className="ml-auto flex gap-1">
+                          <Button size="sm" variant="outline" className="h-6 border-[#343541] px-2 text-[11px]" disabled={proxyTesting === px.id} onClick={() => void doTestProxy(px.id)}>
+                            {proxyTesting === px.id ? t(lang, "proxyTesting") : t(lang, "proxyTest")}
+                          </Button>
+                          <Button size="sm" variant="outline" className="h-6 border-red-500/40 px-2 text-[11px] text-red-300" onClick={() => void doDeleteProxy(px.id)}>
+                            <Trash2 className="h-3 w-3" />
+                          </Button>
+                        </span>
+                      </div>
+                      {(px.last_exit_ip || px.last_error) && (
+                        <p className="mt-0.5 font-mono text-[11px] text-[#71717A]">
+                          {px.last_error
+                            ? px.last_error
+                            : `${px.last_exit_ip}${px.last_latency_ms != null ? ` · ${px.last_latency_ms} ms` : ""}`}
+                        </p>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </section>
 
           {/* Skills (server — used by the agent loop) */}

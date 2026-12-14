@@ -27,6 +27,7 @@ import type {
   Attachment,
   ChatMessage,
   Conversation,
+  GatewayAccount,
   PendingApproval,
   ToolActionState,
   ToolPlanAction,
@@ -93,6 +94,15 @@ interface Props {
   /** Text to prefill the composer with, e.g. "Ask Muse" (C9). */
   composerPrefill: { text: string; at: number } | null;
   model: string;
+  /** Fork multichat: account list + this tab's binding + switcher. */
+  accounts: GatewayAccount[];
+  accountId?: string;
+  onAccountChange: (accountId: string | undefined) => void;
+  /** Per-tab composer draft, restored on tab switch (App keys this
+   * panel by conversation id and keeps the drafts). */
+  initialDraft?: string;
+  initialAttachments?: Attachment[];
+  onDraftChange?: (text: string, attachments: Attachment[]) => void;
 }
 
 function statusColor(status: ToolActionState["status"]): string {
@@ -689,8 +699,14 @@ const MAX_IMAGES_TOTAL_BYTES = 16 * 1024 * 1024;
 
 export function ChatPanel(props: Props) {
   const { lang, conversation } = props;
-  const [draft, setDraft] = useState("");
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [draft, setDraft] = useState(props.initialDraft ?? "");
+  const [attachments, setAttachments] = useState<Attachment[]>(props.initialAttachments ?? []);
+  // Report draft changes up so switching tabs restores them.
+  const onDraftChangeRef = useRef(props.onDraftChange);
+  onDraftChangeRef.current = props.onDraftChange;
+  useEffect(() => {
+    onDraftChangeRef.current?.(draft, attachments);
+  }, [draft, attachments]);
   const [copiedAll, setCopiedAll] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [stickToBottom, setStickToBottom] = useState(true);
@@ -1028,8 +1044,32 @@ export function ChatPanel(props: Props) {
             {messages.length} {t(lang, "messages")}
           </p>
         </div>
+        {/* Fork multichat: per-tab account picker. Changing it rebinds
+            only this tab; other tabs keep streaming on their accounts. */}
         <span className="flex items-center gap-1 rounded-full border border-[#343541] px-2 py-1 text-[11px] text-[#A1A1AA]">
-          <User className="h-3 w-3" /> {t(lang, "profileDefault")}
+          <User className="h-3 w-3" />
+          <select
+            className="max-w-[240px] bg-transparent text-[11px] text-[#F5F5F7] outline-none [&>option]:bg-[#292A34]"
+            title={t(lang, "accountForTab")}
+            value={props.accountId ?? "auto"}
+            onChange={(e) =>
+              props.onAccountChange(e.target.value === "auto" ? undefined : e.target.value)
+            }
+          >
+            <option value="auto">{t(lang, "accountAuto")}</option>
+            {props.accounts.map((a) => {
+              const quota = (a.meta?.quota as { weekly_used_pct?: number } | undefined)
+                ?.weekly_used_pct;
+              const parts = [a.label ?? a.id, String(a.status ?? "")];
+              if (typeof quota === "number") parts.push(`${Math.round(quota)}%`);
+              parts.push(a.proxy ? `proxy ${a.proxy.display}` : t(lang, "accountDirect"));
+              return (
+                <option key={a.id} value={a.id} disabled={a.enabled === false}>
+                  {parts.filter(Boolean).join(" · ")}
+                </option>
+              );
+            })}
+          </select>
         </span>
         <span className="rounded-full bg-[#3867F5]/20 px-2 py-1 font-mono text-[11px] text-[#8aa8ff]">
           {props.model === "muse-chat" ? "Muse" : props.model}
@@ -1042,6 +1082,41 @@ export function ChatPanel(props: Props) {
           <Settings className="h-4 w-4" />
         </Button>
       </div>
+
+      {(() => {
+        // Fork: warn when this tab's bound account is nearly out of
+        // weekly quota, with one-click move to the least-loaded one.
+        const bound = props.accountId
+          ? props.accounts.find((a) => a.id === props.accountId)
+          : undefined;
+        const used = (bound?.meta?.quota as { weekly_used_pct?: number } | undefined)
+          ?.weekly_used_pct;
+        if (!bound || typeof used !== "number" || used < 90) return null;
+        const others = props.accounts.filter(
+          (a) => a.id !== bound.id && a.enabled !== false && String(a.status ?? "") !== "invalid",
+        );
+        const least = [...others].sort((x, y) => {
+          const qx = (x.meta?.quota as { weekly_used_pct?: number } | undefined)?.weekly_used_pct ?? 0;
+          const qy = (y.meta?.quota as { weekly_used_pct?: number } | undefined)?.weekly_used_pct ?? 0;
+          return qx - qy;
+        })[0];
+        return (
+          <div className="flex items-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-[12px] text-amber-200">
+            <span className="flex-1">
+              {t(lang, "quotaLowWarning")} ({bound.label ?? bound.id} · {Math.round(used)}%)
+            </span>
+            {least && (
+              <Button
+                size="sm"
+                className="bg-amber-500 text-black hover:bg-amber-400"
+                onClick={() => props.onAccountChange(least.id)}
+              >
+                {t(lang, "moveToLeastLoaded")}: {least.label ?? least.id}
+              </Button>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Backend warning — while the backend is still (auto-)starting,
         show a neutral "starting…" strip, NOT the unreachable banner +

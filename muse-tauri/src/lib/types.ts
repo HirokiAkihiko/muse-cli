@@ -191,6 +191,10 @@ export interface Conversation {
   messages: ChatMessage[];
   /** Model that was active when this conversation was last used (B7: restored on load). */
   model?: string;
+  /** Fork multichat: account this tab is bound to. Undefined/"auto" =
+   * upstream waterfall across the pool; an account id pins every turn
+   * of this conversation to that account (no silent failover). */
+  accountId?: string;
 }
 
 export type TurboMode = "ask" | "readonly" | "turbo";
@@ -270,11 +274,23 @@ export interface BackendStatus {
   error: string | null;
 }
 
+export interface AccountProxyPublic {
+  scheme: string;
+  host: string;
+  port: number;
+  username?: string | null;
+  has_password?: boolean;
+  display: string;
+}
+
 export interface GatewayAccount {
   id: string;
   label?: string;
   status?: string;
   enabled?: boolean;
+  /** Fork: assigned proxy (masked, never the password) or null = direct. */
+  proxy?: AccountProxyPublic | null;
+  meta?: Record<string, unknown>;
   /** Masked session cookies from `Account.Public()` (muse-store account.rs):
    * keys present, values masked ("abcd...7890" / "***") — presence of the
    * key is what the connected snapshot checks, never the value. */
@@ -292,6 +308,33 @@ export interface GatewayKey {
   prefix?: string;
   revoked?: boolean;
   [key: string]: unknown;
+}
+
+/** One entry of the gateway proxy pool (GET /admin/proxies, masked). */
+export interface ProxyEntry {
+  id: string;
+  proxy: AccountProxyPublic;
+  added_at: number;
+  last_exit_ip?: string | null;
+  last_latency_ms?: number | null;
+  last_tested_at?: number | null;
+  last_error?: string | null;
+}
+
+export interface ProxyImportResult {
+  added: number;
+  duplicates_in_list: number;
+  already_in_pool: number;
+  invalid: Array<{ line: number; text: string; error: string }>;
+  data: ProxyEntry[];
+}
+
+export interface ProxyTestResult {
+  ok: boolean;
+  proxy?: string | null;
+  exit_ip?: string | null;
+  latency_ms?: number | null;
+  error?: string | null;
 }
 
 export function newConversation(): Conversation {

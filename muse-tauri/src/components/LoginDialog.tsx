@@ -23,8 +23,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import type { BackendStatus, GatewayAccount, Settings } from "@/lib/types";
-import { fetchAccounts, unwrapData } from "@/lib/gateway";
+import type { BackendStatus, GatewayAccount, ProxyEntry, Settings } from "@/lib/types";
+import { fetchAccounts, fetchProxies, unwrapData } from "@/lib/gateway";
 import { t, tf, type Lang } from "@/lib/i18n";
 
 interface Props {
@@ -67,6 +67,9 @@ export function LoginDialog(props: Props) {
    * failed — the dialog then falls back to the old UI instead of
    * claiming anything about the accounts. */
   const [accounts, setAccounts] = useState<GatewayAccount[] | null>(null);
+  // Fork: optional proxy for the sign-in window (pool entry id).
+  const [proxies, setProxies] = useState<ProxyEntry[]>([]);
+  const [proxyId, setProxyId] = useState("");
   const pollRef = useRef<number | null>(null);
   /** Auto-close timer (defect 1): armed only on a successful sign-in, so
    * the dialog closes ~1s after the green banner. Stored in a ref so it
@@ -123,6 +126,7 @@ export function LoginDialog(props: Props) {
         try {
           const res = await fetchAccounts(baseUrl, props.settings.apiKey);
           setAccounts(unwrapData<GatewayAccount[]>(res) ?? []);
+          try { setProxies(await fetchProxies(baseUrl, props.settings.apiKey)); } catch { setProxies([]); }
         } catch {
           // Backend down / unreachable: leave accounts null — the dialog
           // still works, it just cannot show the mode banner.
@@ -248,6 +252,7 @@ export function LoginDialog(props: Props) {
         label: label.trim() || "Personal",
         driver: props.settings.driver,
         clearSession,
+        proxyId: proxyId || undefined,
       });
       if (res.already_open) {
         setStatus(t(lang, "loginAlreadyOpen"));
@@ -310,6 +315,24 @@ export function LoginDialog(props: Props) {
               <div className="mb-2 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[12px] text-amber-200">
                 {tf(lang, "loginLabelMismatch", labelTrimmed, existingLabels.join(", "))}
               </div>
+            )}
+            {proxies.length > 0 && (
+              <>
+                <label className="mb-1 block text-[12px] text-[#A1A1AA]">{t(lang, "proxyLoginWith")}</label>
+                <select
+                  value={proxyId}
+                  onChange={(e) => setProxyId(e.currentTarget.value)}
+                  className="mb-1 w-full rounded-md border border-[#343541] bg-[#292A34] px-2 py-2 text-[12px]"
+                >
+                  <option value="">{t(lang, "proxyLoginNone")}</option>
+                  {proxies.map((px) => (
+                    <option key={px.id} value={px.id}>
+                      {px.proxy.display}{px.proxy.username ? ` (${px.proxy.username})` : ""}
+                    </option>
+                  ))}
+                </select>
+                <p className="mb-2 text-[11px] text-[#71717A]">{t(lang, "proxyLoginNote")}</p>
+              </>
             )}
             <label className="mb-1 block text-[12px] text-[#A1A1AA]">{t(lang, "loginCookieLabel")}</label>
             <Input
