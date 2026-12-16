@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/resizable";
 import { Sidebar } from "@/components/Sidebar";
 import { ChatPanel } from "@/components/ChatPanel";
+import { GroupRoomPanel } from "@/components/GroupRoomPanel";
 import { WorkspacePanel, type WorkspaceTab } from "@/components/WorkspacePanel";
 import type { LiveFileEdit } from "@/lib/liveFileEdit";
 import { SettingsDialog } from "@/components/SettingsDialog";
@@ -222,6 +223,9 @@ function App() {
     setLoginOpen(true);
   };
   const [rightCollapsed, setRightCollapsed] = useState(false);
+  // Fork group room: replaces the chat panel while open; tabs keep
+  // streaming underneath and are untouched by the room.
+  const [groupRoomOpen, setGroupRoomOpen] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>("files");
   const [failedDraft, setFailedDraft] = useState<{ text: string; at: number } | null>(null);
   const [composerPrefill, setComposerPrefill] = useState<{ text: string; at: number } | null>(null);
@@ -1619,8 +1623,26 @@ function App() {
             >
               +
             </button>
+            <button
+              className={`ml-auto shrink-0 rounded-md px-2 py-1 text-[12px] ${
+                groupRoomOpen ? "bg-[#3867F5]/25 text-[#8aa8ff]" : "text-[#A1A1AA] hover:bg-[#23242F] hover:text-white"
+              }`}
+              onClick={() => setGroupRoomOpen((v) => !v)}
+              title={lang === "id" ? "Ruang grup multi-akun" : "Multi-account group room"}
+            >
+              {lang === "id" ? "👥 Grup" : "👥 Group"}
+            </button>
           </div>
           <div className="min-h-0 flex-1">
+          {groupRoomOpen ? (
+            <GroupRoomPanel
+              lang={lang}
+              accounts={accounts}
+              gatewayBaseUrl={effectiveBase}
+              gatewayApiKey={settings.apiKey}
+              model={settings.model}
+            />
+          ) : (
           <ChatPanel
             key={activeId ?? "none"}
             accounts={accounts}
@@ -1668,6 +1690,7 @@ function App() {
             composerPrefill={composerPrefill}
             model={settings.model}
           />
+          )}
           </div>
           </div>
         </ResizablePanel>
