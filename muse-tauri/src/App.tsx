@@ -69,6 +69,8 @@ import {
   deleteAgentSession,
   fetchAccounts,
   fetchModels,
+  fetchProxies,
+  setAccountProxy,
   gatewayHealth,
   getAgentChanges,
   revertAgentChange as apiRevertAgentChange,
@@ -490,6 +492,24 @@ function App() {
     },
     [effectiveBase],
   );
+  // Fork VPN: if NordVPN was connected before sign-in, assign that
+  // exit to any account that appears without a proxy yet.
+  useEffect(() => {
+    const host = (() => { try { return localStorage.getItem("muse.nordVpn.connectedHost"); } catch { return null; } })();
+    if (!host || !settings.apiKey) return;
+    const bare = accounts.filter((a) => !a.proxy);
+    if (bare.length === 0) return;
+    void (async () => {
+      try {
+        const pool = await fetchProxies(effectiveBase, settings.apiKey);
+        const entry = pool.find((e) => e.proxy.host === host);
+        if (!entry) return;
+        for (const a of bare) await setAccountProxy(effectiveBase, settings.apiKey, a.id, entry.id);
+        await fetchAccountsOnce(settings.apiKey);
+      } catch { /* retry on next accounts change */ }
+    })();
+  }, [accounts, settings.apiKey, effectiveBase, fetchAccountsOnce]);
+
   const refreshAccounts = useCallback(async () => {
     const key = settings.apiKey;
     // Fail-open: no key yet (fresh install / external gateway without

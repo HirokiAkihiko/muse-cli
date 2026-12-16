@@ -75,10 +75,13 @@ export function VpnPanel(props: {
 
   // Connected = every account egresses via a NordVPN SOCKS5 host.
   const connectedHost = useMemo(() => {
-    if (props.accounts.length === 0) return null;
+    if (props.accounts.length === 0) {
+      // Connected before any sign-in: pending exit for new accounts.
+      try { return localStorage.getItem("muse.nordVpn.connectedHost"); } catch { return null; }
+    }
     const hosts = props.accounts.map((a) => a.proxy?.host ?? null);
     return hosts.every((h) => h && h.endsWith(".socks.nordhold.net")) ? hosts[0] : null;
-  }, [props.accounts]);
+  }, [props.accounts, msg]);
   const connectedLoc = LOCATIONS.find((l) => l.host === connectedHost);
   const selected = LOCATIONS.find((l) => l.host === state.host) ?? LOCATIONS[0];
 
@@ -87,10 +90,8 @@ export function VpnPanel(props: {
       setMsg(id_ ? "Isi service username + password NordVPN dulu." : "Enter your NordVPN service username + password first.");
       return;
     }
-    if (props.accounts.length === 0) {
-      setMsg(id_ ? "Belum ada akun Muse login." : "No signed-in Muse accounts yet.");
-      return;
-    }
+    // No accounts yet is fine: connect first, sign in after — the app
+    // assigns this exit to accounts as they appear (App effect).
     setBusy(true);
     setMsg(id_ ? `Menghubungkan ke ${selected.label}…` : `Connecting to ${selected.label}…`);
     try {
@@ -109,11 +110,16 @@ export function VpnPanel(props: {
         await setAccountProxy(props.gatewayBaseUrl, props.gatewayApiKey, a.id, entry.id);
       }
       save({ ...state, exitIp: test.exit_ip ?? undefined, latencyMs: test.latency_ms ?? undefined });
+      try { localStorage.setItem("muse.nordVpn.connectedHost", selected.host); } catch { /* ignore */ }
       setPassword("");
       setMsg(
-        id_
-          ? `Terhubung ke ${selected.label} — IP keluar ${test.exit_ip} (${test.latency_ms} ms). Semua akun lewat NordVPN.`
-          : `Connected to ${selected.label} — exit IP ${test.exit_ip} (${test.latency_ms} ms). All accounts route via NordVPN.`,
+        props.accounts.length === 0
+          ? id_
+            ? `Terhubung ke ${selected.label} — IP keluar ${test.exit_ip} (${test.latency_ms} ms). Sekarang login akun Muse-mu; akun baru otomatis lewat NordVPN ini.`
+            : `Connected to ${selected.label} — exit IP ${test.exit_ip} (${test.latency_ms} ms). Now sign in to your Muse accounts; new accounts route via this NordVPN exit automatically.`
+          : id_
+            ? `Terhubung ke ${selected.label} — IP keluar ${test.exit_ip} (${test.latency_ms} ms). Semua akun lewat NordVPN.`
+            : `Connected to ${selected.label} — exit IP ${test.exit_ip} (${test.latency_ms} ms). All accounts route via NordVPN.`,
       );
       props.onAccountsChanged();
     } catch (e) {
@@ -130,6 +136,7 @@ export function VpnPanel(props: {
         await setAccountProxy(props.gatewayBaseUrl, props.gatewayApiKey, a.id, null);
       }
       save({ ...state, exitIp: undefined, latencyMs: undefined });
+      try { localStorage.removeItem("muse.nordVpn.connectedHost"); } catch { /* ignore */ }
       setMsg(id_ ? "VPN mati — akun kembali ke koneksi langsung." : "VPN off — accounts are back on a direct connection.");
       props.onAccountsChanged();
     } catch (e) {
