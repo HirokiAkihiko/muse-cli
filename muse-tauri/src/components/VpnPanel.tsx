@@ -65,6 +65,8 @@ export function VpnPanel(props: {
   const id_ = props.lang === "id";
   const [state, setState] = useState<VpnState>(loadState);
   const [password, setPassword] = useState("");
+  const [provider, setProvider] = useState<"nord" | "free">("nord");
+  const [freeLine, setFreeLine] = useState("");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
 
@@ -80,46 +82,36 @@ export function VpnPanel(props: {
       try { return localStorage.getItem("muse.nordVpn.connectedHost"); } catch { return null; }
     }
     const hosts = props.accounts.map((a) => a.proxy?.host ?? null);
-    return hosts.every((h) => h && h.endsWith(".socks.nordhold.net")) ? hosts[0] : null;
+    return hosts.every((h) => h) && hosts.every((h) => h === hosts[0]) ? hosts[0] : null;
   }, [props.accounts, msg]);
   const connectedLoc = LOCATIONS.find((l) => l.host === connectedHost);
   const selected = LOCATIONS.find((l) => l.host === state.host) ?? LOCATIONS[0];
 
-  const connect = async () => {
-    if (!state.username.trim() || !password) {
-      setMsg(id_ ? "Isi service username + password NordVPN dulu." : "Enter your NordVPN service username + password first.");
-      return;
-    }
-    // No accounts yet is fine: connect first, sign in after — the app
-    // assigns this exit to accounts as they appear (App effect).
+  const connectWithLine = async (line: string, label: string, host: string) => {
     setBusy(true);
-    setMsg(id_ ? `Menghubungkan ke ${selected.label}…` : `Connecting to ${selected.label}…`);
+    setMsg(id_ ? `Menghubungkan ke ${label}…` : `Connecting to ${label}…`);
     try {
-      const line = `socks5://${encodeURIComponent(state.username.trim())}:${encodeURIComponent(password)}@${selected.host}:1080`;
       const res = await importProxies(props.gatewayBaseUrl, props.gatewayApiKey, line);
-      const entry = res.data.find((e) => e.proxy.host === selected.host);
-      if (!entry) throw new Error(id_ ? "Proxy NordVPN gagal didaftarkan." : "Could not register the NordVPN proxy.");
+      const entry = res.data.find((e) => e.proxy.host === host) ?? res.data[res.data.length - 1];
+      if (!entry) throw new Error(id_ ? "Proxy gagal didaftarkan — cek formatnya." : "Could not register the proxy — check the format.");
       const test = await testProxy(props.gatewayBaseUrl, props.gatewayApiKey, entry.id);
       if (!test.ok) {
-        throw new Error(
-          (id_ ? "Koneksi NordVPN gagal: " : "NordVPN connection failed: ") +
-            (test.error ?? (id_ ? "cek service credentials" : "check service credentials")),
-        );
+        throw new Error((id_ ? "Koneksi gagal: " : "Connection failed: ") + (test.error ?? ""));
       }
       for (const a of props.accounts) {
         await setAccountProxy(props.gatewayBaseUrl, props.gatewayApiKey, a.id, entry.id);
       }
       save({ ...state, exitIp: test.exit_ip ?? undefined, latencyMs: test.latency_ms ?? undefined });
-      try { localStorage.setItem("muse.nordVpn.connectedHost", selected.host); } catch { /* ignore */ }
+      try { localStorage.setItem("muse.nordVpn.connectedHost", entry.proxy.host); } catch { /* ignore */ }
       setPassword("");
       setMsg(
         props.accounts.length === 0
           ? id_
-            ? `Terhubung ke ${selected.label} — IP keluar ${test.exit_ip} (${test.latency_ms} ms). Sekarang login akun Muse-mu; akun baru otomatis lewat NordVPN ini.`
-            : `Connected to ${selected.label} — exit IP ${test.exit_ip} (${test.latency_ms} ms). Now sign in to your Muse accounts; new accounts route via this NordVPN exit automatically.`
+            ? `Terhubung ke ${label} — IP keluar ${test.exit_ip} (${test.latency_ms} ms). Sekarang login akun Muse-mu; akun baru otomatis lewat jalur ini.`
+            : `Connected to ${label} — exit IP ${test.exit_ip} (${test.latency_ms} ms). Now sign in; new accounts route via this exit automatically.`
           : id_
-            ? `Terhubung ke ${selected.label} — IP keluar ${test.exit_ip} (${test.latency_ms} ms). Semua akun lewat NordVPN.`
-            : `Connected to ${selected.label} — exit IP ${test.exit_ip} (${test.latency_ms} ms). All accounts route via NordVPN.`,
+            ? `Terhubung ke ${label} — IP keluar ${test.exit_ip} (${test.latency_ms} ms). Semua akun lewat jalur ini.`
+            : `Connected to ${label} — exit IP ${test.exit_ip} (${test.latency_ms} ms). All accounts route via this exit.`,
       );
       props.onAccountsChanged();
     } catch (e) {
@@ -127,6 +119,28 @@ export function VpnPanel(props: {
     } finally {
       setBusy(false);
     }
+  };
+
+  const connect = async () => {
+    if (provider === "free") {
+      const raw = freeLine.trim();
+      if (!raw) { setMsg(id_ ? "Tempel proxy gratisnya dulu." : "Paste the free proxy first."); return; }
+      // Accept socks5://user:pass@host:port, host:port:user:pass, host:port
+      let line = raw; let host = "";
+      const m = raw.match(/^(?:socks5|http):\/\/(?:[^@]+@)?([^:\/]+):(\d+)/);
+      const m2 = raw.match(/^([^:\s]+):(\d+)(?::([^:\s]+):(.+))?$/);
+      if (m) host = m[1];
+      else if (m2) { host = m2[1]; line = m2[3] ? `socks5://${encodeURIComponent(m2[3])}:${encodeURIComponent(m2[4])}@${m2[1]}:${m2[2]}` : `socks5://${m2[1]}:${m2[2]}`; }
+      else { setMsg(id_ ? "Format tidak dikenali. Pakai socks5://user:pass@host:port atau host:port:user:pass." : "Unrecognized format. Use socks5://user:pass@host:port or host:port:user:pass."); return; }
+      await connectWithLine(line, id_ ? "proxy gratis" : "free proxy", host);
+      return;
+    }
+    if (!state.username.trim() || !password) {
+      setMsg(id_ ? "Isi service username + password NordVPN dulu." : "Enter your NordVPN service username + password first.");
+      return;
+    }
+    const line = `socks5://${encodeURIComponent(state.username.trim())}:${encodeURIComponent(password)}@${selected.host}:1080`;
+    await connectWithLine(line, selected.label, selected.host);
   };
 
   const disconnect = async () => {
@@ -150,7 +164,7 @@ export function VpnPanel(props: {
     <div className="mx-auto flex h-full min-h-0 w-full max-w-xl flex-col overflow-y-auto px-6 py-6">
       <div className="flex items-center gap-2 text-[15px] font-semibold text-[#F5F5F7]">
         <Globe className="h-5 w-5 text-[#3867F5]" />
-        VPN — NordVPN
+        VPN
       </div>
       <p className="mt-1 text-[12px] leading-relaxed text-[#A1A1AA]">
         {id_
@@ -174,6 +188,38 @@ export function VpnPanel(props: {
         </div>
       </div>
 
+      <div className="mt-4 grid grid-cols-2 gap-1.5">
+        <button disabled={busy} onClick={() => setProvider("nord")}
+          className={`rounded-lg px-3 py-2 text-[12px] font-medium ${provider === "nord" ? "bg-[#3867F5]/25 text-[#8aa8ff]" : "bg-[#292A34] text-[#A1A1AA] hover:text-white"}`}>
+          NordVPN
+        </button>
+        <button disabled={busy} onClick={() => setProvider("free")}
+          className={`rounded-lg px-3 py-2 text-[12px] font-medium ${provider === "free" ? "bg-[#3867F5]/25 text-[#8aa8ff]" : "bg-[#292A34] text-[#A1A1AA] hover:text-white"}`}>
+          {id_ ? "Gratis (cadangan)" : "Free (backup)"}
+        </button>
+      </div>
+      {provider === "free" ? (
+        <>
+          <label className="mt-5 text-[12px] font-medium text-[#A1A1AA]">
+            {id_ ? "Proxy SOCKS5 gratis" : "Free SOCKS5 proxy"}
+          </label>
+          <p className="mt-0.5 text-[11px] leading-relaxed text-[#71717A]">
+            {id_
+              ? "Cadangan kalau NordVPN bermasalah. Daftar gratis di webshare.io (10 proxy, 1 GB/bulan, tanpa kartu), ambil satu proxy Amerika dari dashboard-nya, lalu tempel di sini. Format: socks5://user:pass@host:port atau host:port:user:pass."
+              : "Backup if NordVPN fails. Sign up free at webshare.io (10 proxies, 1 GB/month, no card), take one US proxy from its dashboard, and paste it here. Format: socks5://user:pass@host:port or host:port:user:pass."}
+          </p>
+          <input value={freeLine} disabled={busy}
+            onChange={(e) => setFreeLine(e.target.value)}
+            placeholder="socks5://user:pass@host:port"
+            className="mt-2 rounded-lg bg-[#292A34] px-3 py-2 font-mono text-[12px] text-[#F5F5F7] outline-none placeholder:text-[#71717A]" />
+          <p className="mt-2 text-[11px] leading-relaxed text-[#71717A]">
+            {id_
+              ? "Alternatif gratis lain: aplikasi Windscribe Free / Proton VPN Free di laptop (VPN se-laptop, pilih server Amerika) — aplikasi ini otomatis ikut lewat situ tanpa setting apa pun di sini."
+              : "Other free options: the Windscribe Free / Proton VPN Free laptop apps (whole-laptop VPN, pick a US server) — this app then routes through them with no setup here."}
+          </p>
+        </>
+      ) : (
+        <>
       <label className="mt-5 text-[12px] font-medium text-[#A1A1AA]">
         {id_ ? "Lokasi" : "Location"}
       </label>
@@ -205,6 +251,8 @@ export function VpnPanel(props: {
         onChange={(e) => setPassword(e.target.value)}
         placeholder={id_ ? "Service password" : "Service password"}
         className="mt-2 rounded-lg bg-[#292A34] px-3 py-2 text-[13px] text-[#F5F5F7] outline-none placeholder:text-[#71717A]" />
+        </>
+      )}
 
       <div className="mt-5 flex gap-2">
         <button onClick={() => void connect()} disabled={busy}
