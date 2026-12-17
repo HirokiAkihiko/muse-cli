@@ -1,6 +1,9 @@
 name: Build Android APK
 on:
   workflow_dispatch:
+  push:
+    branches: [feat/multichat-proxy]
+    paths: ["android/**", ".github/workflows/android.yml"]
 permissions:
   contents: write
 jobs:
