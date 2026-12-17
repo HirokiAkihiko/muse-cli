@@ -1,0 +1,14 @@
+plugins { id "com.android.application" }
+android {
+    namespace "id.hiroki.musecli"
+    compileSdk 34
+    defaultConfig {
+        applicationId "id.hiroki.musecli"
+        minSdk 24
+        targetSdk 34
+        versionCode 50
+        versionName "0.5.0"
+    }
+    buildTypes { release { minifyEnabled false } }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}

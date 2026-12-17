@@ -1,0 +1,43 @@
+name: Build Android APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: muse-tauri/package-lock.json
+      - name: Build frontend
+        working-directory: muse-tauri
+        env:
+          VITE_BASE: ./
+        run: |
+          npm ci
+          npm run build
+      - name: Bundle frontend into APK assets
+        run: |
+          mkdir -p android/app/src/main/assets/www
+          cp -r muse-tauri/dist/. android/app/src/main/assets/www/
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Build APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk Muse.CLI_0.5.0_android.apk
+          gh release upload fork-v0.5.0-supabase-pwa Muse.CLI_0.5.0_android.apk --clobber || \
+          gh release create fork-v0.5.0-android Muse.CLI_0.5.0_android.apk --prerelease --title "Muse CLI Android 0.5.0" --notes "APK Android (debug-signed): multichat, Group Room, VPN panel, Ruang Supabase. Multichat butuh gateway laptop/VPS di Settings."
