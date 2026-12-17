@@ -27,6 +27,7 @@ import { Sidebar } from "@/components/Sidebar";
 import { ChatPanel } from "@/components/ChatPanel";
 import { GroupRoomPanel } from "@/components/GroupRoomPanel";
 import { VpnPanel } from "@/components/VpnPanel";
+import { SupabaseRoomPanel } from "@/components/SupabaseRoomPanel";
 import { WorkspacePanel, type WorkspaceTab } from "@/components/WorkspacePanel";
 import type { LiveFileEdit } from "@/lib/liveFileEdit";
 import { SettingsDialog } from "@/components/SettingsDialog";
@@ -230,6 +231,7 @@ function App() {
   // streaming underneath and are untouched by the room.
   const [groupRoomOpen, setGroupRoomOpen] = useState(false);
   const [vpnOpen, setVpnOpen] = useState(false);
+  const [roomOpen, setRoomOpen] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>("files");
   const [failedDraft, setFailedDraft] = useState<{ text: string; at: number } | null>(null);
   const [composerPrefill, setComposerPrefill] = useState<{ text: string; at: number } | null>(null);
@@ -1649,7 +1651,7 @@ function App() {
               className={`ml-auto shrink-0 rounded-md px-2 py-1 text-[12px] ${
                 groupRoomOpen ? "bg-[#3867F5]/25 text-[#8aa8ff]" : "text-[#A1A1AA] hover:bg-[#23242F] hover:text-white"
               }`}
-              onClick={() => { setGroupRoomOpen((v) => !v); setVpnOpen(false); }}
+              onClick={() => { setGroupRoomOpen((v) => !v); setVpnOpen(false); setRoomOpen(false); }}
               title={lang === "id" ? "Ruang grup multi-akun" : "Multi-account group room"}
             >
               {lang === "id" ? "👥 Grup" : "👥 Group"}
@@ -1658,14 +1660,25 @@ function App() {
               className={`shrink-0 rounded-md px-2 py-1 text-[12px] ${
                 vpnOpen ? "bg-[#3867F5]/25 text-[#8aa8ff]" : "text-[#A1A1AA] hover:bg-[#23242F] hover:text-white"
               }`}
-              onClick={() => { setVpnOpen((v) => !v); setGroupRoomOpen(false); }}
+              onClick={() => { setVpnOpen((v) => !v); setGroupRoomOpen(false); setRoomOpen(false); }}
               title="VPN — NordVPN"
             >
               🛡 VPN
             </button>
+            <button
+              className={`shrink-0 rounded-md px-2 py-1 text-[12px] ${
+                roomOpen ? "bg-[#3867F5]/25 text-[#8aa8ff]" : "text-[#A1A1AA] hover:bg-[#23242F] hover:text-white"
+              }`}
+              onClick={() => { setRoomOpen((v) => !v); setGroupRoomOpen(false); setVpnOpen(false); }}
+              title={lang === "id" ? "Ruang grup Supabase" : "Supabase group room"}
+            >
+              {lang === "id" ? "💬 Ruang" : "💬 Room"}
+            </button>
           </div>
           <div className="min-h-0 flex-1">
-          {vpnOpen ? (
+          {roomOpen ? (
+            <SupabaseRoomPanel lang={lang} />
+          ) : vpnOpen ? (
             <VpnPanel
               lang={lang}
               accounts={accounts}

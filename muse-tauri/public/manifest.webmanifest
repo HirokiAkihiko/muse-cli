@@ -1,0 +1,13 @@
+{
+  "name": "Muse CLI",
+  "short_name": "Muse CLI",
+  "description": "Multichat Muse multi-akun, Group Room, VPN, Ruang Supabase",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "background_color": "#17181F",
+  "theme_color": "#17181F",
+  "icons": [
+    { "src": "favicon.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}
